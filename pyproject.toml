@@ -6,14 +6,14 @@ readme = "README.md"
 authors = [
     { name = "Juan José Camacho", email = "juanjose34251@gmail.com" }
 ]
-requires-python = ">=3.11"
+requires-python = ">=3.14,<3.15"
 dependencies = [
+    "audioop-lts>=0.2.2",
     "dbus-fast>=5.2.0 ; sys_platform == 'linux'",
     "dearpygui>=2.3.1",
-    "numpy>=2.4.6",
     "pillow>=13.0.0",
     "pystray>=0.19.5 ; sys_platform == 'win32'",
-    "sounddevice>=0.5.6",
+    "sounddevice>=0.5.6 ; sys_platform == 'win32'",
 ]
 
 [project.scripts]
