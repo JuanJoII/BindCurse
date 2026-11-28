@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from typing import Callable, Optional
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class TrayState:
     mic_ready: bool
     muted: bool
@@ -41,7 +41,7 @@ class TrayState:
         return f"{self.status_line}{mon}\nConectar a {self.ip}:{self.port} (UDP)"
 
 
-@dataclass
+@dataclass(slots=True)
 class TrayCallbacks:
     get_state: Callable[[], TrayState]
     show_window: Callable[[], None]

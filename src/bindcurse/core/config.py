@@ -61,7 +61,7 @@ def get_config_file_path() -> Path:
     return get_config_dir() / "config.json"
 
 
-@dataclass
+@dataclass(slots=True)
 class UserSettings:
     """
     Persistent application settings saved between sessions in JSON format.

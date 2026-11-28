@@ -5,7 +5,6 @@ import json
 import socket
 import subprocess
 import threading
-from collections import deque
 
 from bindcurse.core.config import APP_NAME, UserSettings
 from bindcurse.core import get_orchestrator
@@ -52,10 +51,6 @@ class VirtualMicApp:
             self.selected_ip = self.settings.preferred_ip
         else:
             self.selected_ip = known_ips[0] if known_ips else "127.0.0.1"
-
-        self.level_history: deque[float] = deque([0.0] * 120, maxlen=120)
-        self._large_font: int | str | None = None
-        self._known_table_ips: list[str] = []
 
         # Background / lifecycle state
         self.keep_in_background: bool = self.settings.keep_in_background
