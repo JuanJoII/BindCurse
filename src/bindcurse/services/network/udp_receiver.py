@@ -1,7 +1,6 @@
 from __future__ import annotations
 
-import array
-import math
+import audioop
 import platform
 import socket
 import struct
@@ -11,6 +10,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable, List, Tuple
 
+from bindcurse.core import get_orchestrator
 from bindcurse.core.config import (
     AUDIO_HEADER_SIZE,
     AUDIO_MAGIC,
@@ -18,14 +18,15 @@ from bindcurse.core.config import (
     DEFAULT_UDP_PORT,
     PROTOCOL_PREFIX,
 )
-from bindcurse.core import get_orchestrator
 from bindcurse.services.network.os_network import (
     get_windows_ips,
     probe_primary_ip,
 )
 
+_SEQ_STRUCT = struct.Struct("<I")
 
-@dataclass
+
+@dataclass(slots=True)
 class DeviceInfo:
     ip: str
     port: int
@@ -123,6 +124,7 @@ class UDPAudioReceiver:
         self._lock = threading.Lock()
 
         self._devices: dict[str, DeviceInfo] = {}
+        self._blocked_ips: set[str] = set()
         self.total_packets = 0
         self.total_bytes = 0
         self.current_rms = 0.0
@@ -219,6 +221,10 @@ class UDPAudioReceiver:
             dev = self._devices.get(ip)
             if dev is not None:
                 dev.blocked = not dev.blocked
+                if dev.blocked:
+                    self._blocked_ips.add(ip)
+                else:
+                    self._blocked_ips.discard(ip)
                 return dev.blocked
         return False
 
@@ -233,6 +239,7 @@ class UDPAudioReceiver:
             ]
             for ip in to_delete:
                 del self._devices[ip]
+                self._blocked_ips.discard(ip)
                 removed += 1
         return removed
 
@@ -325,7 +332,7 @@ class UDPAudioReceiver:
 
             # 2. Extract PCM Audio payload (BCPM Header vs Raw Stream)
             if data.startswith(AUDIO_MAGIC) and len(data) >= AUDIO_HEADER_SIZE:
-                seq = struct.unpack("<I", data[4:8])[0]
+                seq = _SEQ_STRUCT.unpack_from(data, 4)[0]
                 raw_pcm = data[AUDIO_HEADER_SIZE:]
                 has_seq = True
             else:
@@ -340,20 +347,17 @@ class UDPAudioReceiver:
             if valid_len != len(raw_pcm):
                 raw_pcm = raw_pcm[:valid_len]
 
-            # Audio levels calculation if GUI is active
+            # Audio levels calculation in C (audioop) if GUI is active and IP is not blocked
             rms = 0.0
             peak = 0.0
-            if self.compute_levels:
-                samples = array.array("h")
-                samples.frombytes(raw_pcm)
-                if sys.byteorder != "little":
-                    samples.byteswap()
-                n = len(samples)
-                if n > 0:
-                    max_abs = max(abs(max(samples)), abs(min(samples)))
-                    peak = max_abs / 32768.0
-                    sum_sq = sum(s * s for s in samples)
-                    rms = math.sqrt(sum_sq / n) / 32768.0
+            if self.compute_levels and ip not in self._blocked_ips:
+                pcm_native = (
+                    raw_pcm
+                    if sys.byteorder == "little"
+                    else audioop.byteswap(raw_pcm, 2)
+                )
+                peak = audioop.max(pcm_native, 2) / 32768.0
+                rms = audioop.rms(pcm_native, 2) / 32768.0
 
             with self._lock:
                 dev = self._devices.get(ip)

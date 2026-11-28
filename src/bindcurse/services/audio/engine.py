@@ -1,16 +1,13 @@
 from __future__ import annotations
 
-import array
 import atexit
-import math
+import audioop
 import queue
-import socket
-import struct
 import sys
 import threading
-import time
 from typing import TYPE_CHECKING
 
+from bindcurse.core import get_orchestrator
 from bindcurse.core.config import (
     AUDIO_MAGIC,
     CHANNELS,
@@ -18,7 +15,6 @@ from bindcurse.core.config import (
     CURRENT_PLATFORM,
     SAMPLE_RATE,
 )
-from bindcurse.core import get_orchestrator
 
 if TYPE_CHECKING:
     from bindcurse.services.audio.linux_backend import LinuxAudioBackend
@@ -26,24 +22,20 @@ if TYPE_CHECKING:
 
 
 def _scale_pcm_s16le(raw_bytes: bytes, gain: float) -> bytes:
-    """Scales 16-bit signed little-endian PCM samples with clipping using stdlib array."""
+    """Scales 16-bit signed little-endian PCM samples with clipping using C audioop."""
     valid_len = len(raw_bytes) & ~1
     if valid_len <= 0:
         return b""
-    arr = array.array("h")
-    arr.frombytes(raw_bytes[:valid_len])
-    if sys.byteorder != "little":
-        arr.byteswap()
-    scaled = array.array(
-        "h",
-        (
-            -32768 if (v := int(s * gain)) < -32768 else (32767 if v > 32767 else v)
-            for s in arr
-        ),
+    pcm: bytes | memoryview = (
+        raw_bytes
+        if valid_len == len(raw_bytes)
+        else memoryview(raw_bytes)[:valid_len]
     )
     if sys.byteorder != "little":
-        scaled.byteswap()
-    return scaled.tobytes()
+        pcm = audioop.byteswap(pcm, 2)
+        scaled = audioop.mul(pcm, 2, gain)
+        return audioop.byteswap(scaled, 2)
+    return audioop.mul(pcm, 2, gain)
 
 
 class VirtualMicEngine:
@@ -73,6 +65,7 @@ class VirtualMicEngine:
         self.status_message: str = "Iniciando..."
 
         self._lock = threading.Lock()
+        self._silence_buf: bytes = b"\x00" * (CHUNK_SAMPLES * channels * 2)
         self._audio_queue: queue.Queue[bytes] = queue.Queue(maxsize=20)
         self._worker_running = True
         self._worker_thread = threading.Thread(
@@ -155,7 +148,11 @@ class VirtualMicEngine:
                 else:
                     mic_bytes = raw_bytes
             else:
-                mic_bytes = b"\x00" * len(raw_bytes)
+                mic_bytes = (
+                    self._silence_buf
+                    if len(raw_bytes) == len(self._silence_buf)
+                    else b"\x00" * len(raw_bytes)
+                )
 
             # 2. Prepare System Output Monitor PCM buffer (if enabled)
             monitor_bytes: bytes | None = None
@@ -190,6 +187,12 @@ class VirtualMicEngine:
         """
 
         def _worker() -> None:
+            import array
+            import math
+            import socket
+            import struct
+            import time
+
             chunk_samples = CHUNK_SAMPLES
             total_chunks = int((duration_sec * self.sample_rate) / chunk_samples)
             try:
