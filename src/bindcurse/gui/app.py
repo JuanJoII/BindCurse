@@ -44,6 +44,7 @@ class VirtualMicApp:
         self.receiver = UDPAudioReceiver(
             port=self.udp_port,
             on_audio_chunk=self.audio.process_audio_chunk,
+            on_activity_changed=self._notify_tray,
         )
         self.local_ips: list[tuple[str, str]] = get_local_ips()
         known_ips = [ip for _, ip in self.local_ips]
@@ -74,16 +75,17 @@ class VirtualMicApp:
             )
         )
 
+    def _notify_tray(self) -> None:
+        tray = getattr(self, "tray", None)
+        if tray is not None:
+            tray.notify_change()
+
     def get_tray_state(self) -> TrayState:
-        active = 0
-        for dev in self.receiver.get_devices_snapshot():
-            if dev.is_active and not dev.blocked:
-                active += 1
         return TrayState(
             mic_ready=self.audio.virtual_mic_ready,
             muted=self.audio.mic_muted,
             monitor=self.audio.monitor_enabled,
-            active_devices=active,
+            active_devices=self.receiver.get_active_device_count(),
             ip=self.selected_ip,
             port=self.udp_port,
         )
@@ -95,6 +97,7 @@ class VirtualMicApp:
         self.receiver.start()
         self._start_ipc_server()
         self.tray.start()
+        self.tray.notify_change()
 
     def stop_services(self) -> None:
         self._quit_requested = True
@@ -247,6 +250,7 @@ class VirtualMicApp:
                 self.selected_ip = arg
                 self.settings.preferred_ip = arg
                 self.settings.save()
+                self._notify_tray()
             return {"ok": True, "ip": self.selected_ip}
         if cmd == "REFRESH_IPS":
             self._refresh_ips_callback()
@@ -305,6 +309,7 @@ class VirtualMicApp:
     def _refresh_ips_callback(self) -> None:
         self.local_ips = get_local_ips()
         self.selected_ip = self.local_ips[0][1] if self.local_ips else "127.0.0.1"
+        self._notify_tray()
 
     def _on_ip_combo_selected(self, _sender: int, app_data: str) -> None:
         if app_data:
@@ -312,16 +317,19 @@ class VirtualMicApp:
             self.selected_ip = ip
             self.settings.preferred_ip = ip
             self.settings.save()
+            self._notify_tray()
 
     def _on_monitor_toggled(self, _sender: int, app_data: bool) -> None:
         self.audio.set_monitor_enabled(bool(app_data))
         self.settings.monitor_enabled = self.audio.monitor_enabled
         self.settings.save()
+        self._notify_tray()
 
     def _on_mute_toggled(self, _sender: int, app_data: bool) -> None:
         self.audio.mic_muted = bool(app_data)
         self.settings.mic_muted = self.audio.mic_muted
         self.settings.save()
+        self._notify_tray()
 
     def _on_bg_toggled(self, _sender: int, app_data: bool) -> None:
         self.keep_in_background = bool(app_data)
@@ -340,6 +348,7 @@ class VirtualMicApp:
 
     def _on_recreate_mic(self) -> None:
         self.audio.setup_virtual_mic()
+        self._notify_tray()
 
     def _on_test_tone(self) -> None:
         self.audio.send_test_tone_udp(port=self.udp_port, duration_sec=1.5)

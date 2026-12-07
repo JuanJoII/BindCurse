@@ -20,7 +20,7 @@ M_ROOT, M_OPEN, M_SEP1, M_STATUS, M_ADDR, M_SEP2, M_MONITOR, M_MUTE, M_SEP3, M_Q
 
 
 class LinuxSNITray(TrayIcon):
-    POLL_INTERVAL = 1.0
+    ACTIVE_POLL_INTERVAL = 2.6
 
     def __init__(self, callbacks: TrayCallbacks) -> None:
         super().__init__(callbacks)
@@ -29,19 +29,22 @@ class LinuxSNITray(TrayIcon):
         self._bus = None
         self._item = None
         self._menu = None
-        self._stop_evt: Optional[asyncio.Event] = None
+        self._wake_evt: Optional[asyncio.Event] = None
+        self._stopping = False
         self.bus_name = f"org.kde.StatusNotifierItem-{os.getpid()}-1"
         self.state: TrayState = callbacks.get_state()
         self.revision = 1
 
     def start(self) -> None:
+        self._stopping = False
         self._thread = threading.Thread(
             target=self._thread_main, name="SNITray", daemon=True
         )
         self._thread.start()
 
     def stop(self) -> None:
-        loop, evt = self._loop, self._stop_evt
+        self._stopping = True
+        loop, evt = self._loop, self._wake_evt
         if loop is not None and evt is not None and loop.is_running():
             loop.call_soon_threadsafe(evt.set)
         if self._thread is not None and self._thread is not threading.current_thread():
@@ -62,11 +65,12 @@ class LinuxSNITray(TrayIcon):
         threading.Thread(target=self._safe_call, args=(fn,), daemon=True).start()
 
     def request_refresh(self) -> None:
-        loop = self._loop
-        if loop is not None and loop.is_running():
-            loop.call_soon_threadsafe(
-                lambda: asyncio.ensure_future(self._refresh(force=False))
-            )
+        loop, evt = self._loop, self._wake_evt
+        if loop is not None and evt is not None and loop.is_running():
+            loop.call_soon_threadsafe(evt.set)
+
+    def notify_change(self) -> None:
+        self.request_refresh()
 
     @staticmethod
     def _safe_call(fn: Callable[[], None]) -> None:
@@ -93,7 +97,7 @@ class LinuxSNITray(TrayIcon):
         from dbus_fast import BusType
         from dbus_fast.aio import MessageBus
 
-        self._stop_evt = asyncio.Event()
+        self._wake_evt = asyncio.Event()
         bus = await MessageBus(bus_type=BusType.SESSION).connect()
         self._bus = bus
 
@@ -107,13 +111,17 @@ class LinuxSNITray(TrayIcon):
         await self._watch_for_watcher_restarts()
 
         try:
-            while not self._stop_evt.is_set():
+            while not self._stopping:
+                timeout = (
+                    self.ACTIVE_POLL_INTERVAL if self.state.active_devices > 0 else None
+                )
                 try:
-                    await asyncio.wait_for(
-                        self._stop_evt.wait(), timeout=self.POLL_INTERVAL
-                    )
+                    await asyncio.wait_for(self._wake_evt.wait(), timeout=timeout)
                 except asyncio.TimeoutError:
                     pass
+                self._wake_evt.clear()
+                if self._stopping:
+                    break
                 await self._refresh(force=False)
         finally:
             try:
