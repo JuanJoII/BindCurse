@@ -809,8 +809,13 @@ class GuiSessionWindow:
             last_ui_update = 0.0
             while dpg.is_dearpygui_running() and not self._closing:
                 frame_start = time.monotonic()
-                minimized = dpg.is_viewport_minimized()
-                if not minimized and (frame_start - last_ui_update >= _UI_UPDATE_INTERVAL):
+                minimized = (
+                    dpg.get_viewport_client_height() <= 0
+                    or dpg.get_viewport_client_width() <= 0
+                )
+                if not minimized and (
+                    frame_start - last_ui_update >= _UI_UPDATE_INTERVAL
+                ):
                     self._update_frame()
                     last_ui_update = frame_start
                 dpg.render_dearpygui_frame()

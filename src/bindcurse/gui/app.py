@@ -66,6 +66,7 @@ class VirtualMicApp:
         self._ipc_wake_r: socket.socket | None = None
         self._ipc_wake_w: socket.socket | None = None
         self._ipc_thread: threading.Thread | None = None
+        self._ipc_stopping: bool = False
 
         # System tray icon (Waybar/Quickshell via StatusNotifierItem, Windows notification area)
         self.tray: TrayIcon = create_tray(
@@ -134,6 +135,7 @@ class VirtualMicApp:
             self._ipc_sock = srv
             self._ipc_wake_r = wake_r
             self._ipc_wake_w = wake_w
+            self._ipc_stopping = False
             self._ipc_thread = threading.Thread(
                 target=self._ipc_loop, name="VirtualMicIPC", daemon=True
             )
@@ -142,6 +144,7 @@ class VirtualMicApp:
             self._stop_ipc_server()
 
     def _stop_ipc_server(self) -> None:
+        self._ipc_stopping = True
         wake_w = self._ipc_wake_w
         if wake_w is not None:
             try:
@@ -200,7 +203,7 @@ class VirtualMicApp:
                 return False
 
         try:
-            while not self._quit_requested:
+            while not self._quit_requested and not self._ipc_stopping:
                 try:
                     events = sel.select()
                 except OSError:
@@ -213,6 +216,8 @@ class VirtualMicApp:
                             wake_r.recv(64)
                         except OSError:
                             pass
+                        if self._quit_requested or self._ipc_stopping:
+                            break
                         continue
 
                     if tag == "accept":
