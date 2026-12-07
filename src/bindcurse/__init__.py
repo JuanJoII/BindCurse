@@ -14,6 +14,7 @@ def __getattr__(name: str) -> Any:
     if name == "VirtualMicApp":
         from bindcurse.gui.app import VirtualMicApp
 
+        globals()[name] = VirtualMicApp
         return VirtualMicApp
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 

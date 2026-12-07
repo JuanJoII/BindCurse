@@ -697,7 +697,7 @@ class GuiSessionWindow:
             self._large_font = setup_theme_and_fonts()
             self._build_ui()
 
-            viewport_title = "BindCurse — Receptor de Micrófono UDP (48kHz 16-bit Mono)"
+            viewport_title = "Bind Curse"
             dpg.create_viewport(
                 title=viewport_title,
                 width=940,

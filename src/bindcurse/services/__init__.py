@@ -21,13 +21,19 @@ def __getattr__(name: str) -> Any:
     if name in ("VirtualMicEngine", "LinuxAudioBackend", "WindowsAudioBackend"):
         from bindcurse.services import audio
 
-        return getattr(audio, name)
+        value = getattr(audio, name)
+        globals()[name] = value
+        return value
     if name in ("DeviceInfo", "UDPAudioReceiver", "get_local_ips", "send_ipc_command"):
         from bindcurse.services import network
 
-        return getattr(network, name)
+        value = getattr(network, name)
+        globals()[name] = value
+        return value
     if name in ("TrayCallbacks", "TrayIcon", "TrayState", "create_tray"):
         from bindcurse.services import tray
 
-        return getattr(tray, name)
+        value = getattr(tray, name)
+        globals()[name] = value
+        return value
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

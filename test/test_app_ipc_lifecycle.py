@@ -58,7 +58,7 @@ def test_app_ipc_flow() -> None:
         f"[1] App iniciada en 2do plano. gui_active: {st1.get('gui_active') if st1 else None}"
     )
     assert st1 is not None and not st1.get("gui_active")
-    assert not is_window_present("BindCurse — Receptor"), "No debería haber ventana aún"
+    assert not is_window_present("Bind Curse"), "No debería haber ventana aún"
 
     # 2. Enviar SHOW
     print("\n[2] Enviando SHOW vía IPC...")
@@ -67,7 +67,7 @@ def test_app_ipc_flow() -> None:
     st2 = send_ipc_command(control_port, "STATUS")
     print(f"    gui_active tras SHOW: {st2.get('gui_active') if st2 else None}")
     assert st2 and st2.get("gui_active")
-    assert is_window_present("BindCurse — Receptor"), "La ventana debería estar visible"
+    assert is_window_present("Bind Curse"), "La ventana debería estar visible"
 
     # 3. Enviar HIDE
     print("\n[3] Enviando HIDE vía IPC...")
@@ -79,7 +79,7 @@ def test_app_ipc_flow() -> None:
         f"    gui_active tras HIDE: {st3.get('gui_active') if st3 else None} (Daemon RSS: {rss_after_hide:.2f} MB)"
     )
     assert st3 and not st3.get("gui_active")
-    assert not is_window_present("BindCurse — Receptor"), (
+    assert not is_window_present("Bind Curse"), (
         "La ventana debería haberse destruido por completo"
     )
     assert "dearpygui" not in sys.modules, (
@@ -99,7 +99,7 @@ def test_app_ipc_flow() -> None:
     st4 = send_ipc_command(control_port, "STATUS")
     print(f"    gui_active tras 2do SHOW: {st4.get('gui_active') if st4 else None}")
     assert st4 and st4.get("gui_active")
-    assert is_window_present("BindCurse — Receptor"), (
+    assert is_window_present("Bind Curse"), (
         "La ventana debería estar visible nuevamente"
     )
 
@@ -109,7 +109,7 @@ def test_app_ipc_flow() -> None:
     app_thread.join(timeout=3.0)
     print(f"    App finalizada limpiamente: {not app_thread.is_alive()}")
     assert not app_thread.is_alive(), "El hilo de la app debería haber terminado"
-    assert not is_window_present("BindCurse — Receptor"), (
+    assert not is_window_present("Bind Curse"), (
         "Ninguna ventana debe quedar abierta"
     )
 
