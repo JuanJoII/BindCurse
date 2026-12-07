@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import gc
 import json
+import selectors
 import socket
 import subprocess
 import threading
@@ -62,6 +63,8 @@ class VirtualMicApp:
         self._gui_close_event = threading.Event()
         self._gui_proc: subprocess.Popen[bytes] | None = None
         self._ipc_sock: socket.socket | None = None
+        self._ipc_wake_r: socket.socket | None = None
+        self._ipc_wake_w: socket.socket | None = None
         self._ipc_thread: threading.Thread | None = None
 
         # System tray icon (Waybar/Quickshell via StatusNotifierItem, Windows notification area)
@@ -107,12 +110,7 @@ class VirtualMicApp:
         self._terminate_gui_process()
         self.settings.flush()
         self.tray.stop()
-        if self._ipc_sock is not None:
-            try:
-                self._ipc_sock.close()
-            except OSError:
-                pass
-            self._ipc_sock = None
+        self._stop_ipc_server()
         self.receiver.stop()
         self.audio.shutdown()
 
@@ -129,44 +127,159 @@ class VirtualMicApp:
             srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             srv.bind(("127.0.0.1", self.control_port))
             srv.listen(64)
-            srv.settimeout(0.5)
+            srv.setblocking(False)
+            wake_r, wake_w = socket.socketpair()
+            wake_r.setblocking(False)
+            wake_w.setblocking(False)
             self._ipc_sock = srv
+            self._ipc_wake_r = wake_r
+            self._ipc_wake_w = wake_w
             self._ipc_thread = threading.Thread(
                 target=self._ipc_loop, name="VirtualMicIPC", daemon=True
             )
             self._ipc_thread.start()
         except OSError:
-            pass
+            self._stop_ipc_server()
+
+    def _stop_ipc_server(self) -> None:
+        wake_w = self._ipc_wake_w
+        if wake_w is not None:
+            try:
+                wake_w.send(b"\x01")
+            except OSError:
+                pass
+        ipc_thread = self._ipc_thread
+        if (
+            ipc_thread is not None
+            and ipc_thread.is_alive()
+            and ipc_thread is not threading.current_thread()
+        ):
+            ipc_thread.join(timeout=1.0)
+        self._ipc_thread = None
+        for attr in ("_ipc_sock", "_ipc_wake_r", "_ipc_wake_w"):
+            s = getattr(self, attr, None)
+            setattr(self, attr, None)
+            if s is not None:
+                try:
+                    s.close()
+                except OSError:
+                    pass
 
     def _ipc_loop(self) -> None:
         srv = self._ipc_sock
-        if srv is None:
+        wake_r = self._ipc_wake_r
+        if srv is None or wake_r is None:
             return
-        while not self._quit_requested:
+
+        sel = selectors.DefaultSelector()
+        sel.register(srv, selectors.EVENT_READ, data="accept")
+        sel.register(wake_r, selectors.EVENT_READ, data="wake")
+        clients: dict[socket.socket, bytearray] = {}
+
+        def _close_client(sock: socket.socket) -> None:
+            clients.pop(sock, None)
             try:
-                conn, _ = srv.accept()
-            except socket.timeout:
-                continue
+                sel.unregister(sock)
+            except Exception:
+                pass
+            try:
+                sock.close()
             except OSError:
-                break
+                pass
 
-            threading.Thread(
-                target=self._serve_ipc_connection,
-                args=(conn,),
-                daemon=True,
-            ).start()
-
-    def _serve_ipc_connection(self, conn: socket.socket) -> None:
-        with conn:
+        def _dispatch_line(sock: socket.socket, raw_line: bytes) -> bool:
+            raw_cmd = raw_line.decode("utf-8", errors="replace").strip()
+            resp = self._handle_ipc_command(raw_cmd)
+            payload = (json.dumps(resp) + "\n").encode("utf-8")
             try:
+                sock.settimeout(0.5)
+                sock.sendall(payload)
+                sock.setblocking(False)
+                return True
+            except OSError:
+                return False
+
+        try:
+            while not self._quit_requested:
                 try:
-                    conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    events = sel.select()
                 except OSError:
-                    pass
-                conn.settimeout(1.0)
-                raw_cmd = conn.recv(1024).decode("utf-8", errors="replace").strip()
-                resp = self._handle_ipc_command(raw_cmd)
-                conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+                    break
+
+                for key, _ in events:
+                    tag = key.data
+                    if tag == "wake":
+                        try:
+                            wake_r.recv(64)
+                        except OSError:
+                            pass
+                        continue
+
+                    if tag == "accept":
+                        while True:
+                            try:
+                                conn, _ = srv.accept()
+                            except BlockingIOError:
+                                break
+                            except OSError:
+                                break
+                            try:
+                                conn.setsockopt(
+                                    socket.IPPROTO_TCP, socket.TCP_NODELAY, 1
+                                )
+                            except OSError:
+                                pass
+                            conn.setblocking(False)
+                            clients[conn] = bytearray()
+                            sel.register(conn, selectors.EVENT_READ, data="client")
+                        continue
+
+                    conn = key.fileobj
+                    assert isinstance(conn, socket.socket)
+                    buf = clients.get(conn)
+                    if buf is None:
+                        _close_client(conn)
+                        continue
+
+                    try:
+                        chunk = conn.recv(4096)
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        _close_client(conn)
+                        continue
+
+                    if not chunk:
+                        if buf:
+                            _dispatch_line(conn, bytes(buf))
+                        _close_client(conn)
+                        continue
+
+                    buf.extend(chunk)
+                    if len(buf) > 65536:
+                        _close_client(conn)
+                        continue
+
+                    alive = True
+                    while True:
+                        nl = buf.find(b"\n")
+                        if nl == -1:
+                            break
+                        line = bytes(buf[:nl])
+                        del buf[: nl + 1]
+                        if not _dispatch_line(conn, line):
+                            _close_client(conn)
+                            alive = False
+                            break
+                        if self._quit_requested:
+                            break
+                    if not alive:
+                        continue
+        finally:
+            for sock in list(clients):
+                _close_client(sock)
+            try:
+                sel.close()
             except Exception:
                 pass
 
@@ -389,11 +502,25 @@ class VirtualMicApp:
             proc = self.orchestrator.spawn_gui_process(self.control_port)
             self._gui_proc = proc
 
+            def _wait_gui_exit(child: subprocess.Popen[bytes]) -> None:
+                try:
+                    child.wait()
+                finally:
+                    self._gui_close_event.set()
+
+            threading.Thread(
+                target=_wait_gui_exit,
+                args=(proc,),
+                name="GuiExitWaiter",
+                daemon=True,
+            ).start()
+
             while proc.poll() is None:
                 if self._quit_requested or self._hide_requested:
                     self._terminate_gui_process(graceful_timeout=1.2)
                     break
-                self._gui_close_event.wait(timeout=0.05)
+                self._gui_close_event.wait()
+                self._gui_close_event.clear()
         finally:
             exit_code = proc.poll() if proc is not None else None
             if (
