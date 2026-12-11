@@ -205,7 +205,7 @@ impl BindCurseView {
         ));
 
         let last_local_ips = initial.local_ips.clone();
-        let bg_view = cx.new(|_| ReactiveBgView::new(FieldShape::Rise, window));
+        let bg_view = cx.new(|_| ReactiveBgView::new(FieldShape::Horizon, window));
         let bg_view_for_loop = bg_view.clone();
 
         // Adaptive IPC sync + isolated reactive background entity loop:
