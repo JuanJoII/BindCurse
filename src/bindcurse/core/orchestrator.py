@@ -30,9 +30,60 @@ class PlatformOrchestrator(ABC):
     ) -> subprocess.Popen[bytes]:
         """Spawns the background BindCurse daemon detached from the current terminal."""
 
+    @staticmethod
+    def _resolve_rust_ui_binary() -> str | None:
+        """
+        Locates the compiled Rust GPUI binary (`bindcurse-ui` / `bindcurse-ui.exe`).
+
+        Search order:
+        1. Explicit `BINDCURSE_UI_BIN` environment override.
+        2. Packaged locations next to `sys.executable` (Nuitka `--standalone`).
+        3. Development builds inside `BindCurse-ui-rs/target/{release,debug}`
+           (prefers the most recently modified build when both exist).
+
+        Set `BINDCURSE_UI=dpg` to force the legacy Dear PyGui window.
+        """
+        if os.environ.get("BINDCURSE_UI", "").strip().lower() == "dpg":
+            return None
+
+        bin_name = "bindcurse-ui.exe" if IS_WINDOWS else "bindcurse-ui"
+
+        override = os.environ.get("BINDCURSE_UI_BIN", "").strip()
+        if override and os.path.isfile(override):
+            return override
+
+        exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+        for packaged_candidate in (
+            os.path.join(exe_dir, "bin", bin_name),
+            os.path.join(exe_dir, bin_name),
+        ):
+            if os.path.isfile(packaged_candidate):
+                return packaged_candidate
+
+        repo_root = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), "..", "..", "..")
+        )
+        dev_roots = [repo_root]
+        cwd = os.getcwd()
+        if os.path.abspath(cwd) != repo_root:
+            dev_roots.append(cwd)
+
+        dev_candidates: list[str] = []
+        for root in dev_roots:
+            for profile in ("release", "debug"):
+                candidate = os.path.join(
+                    root, "BindCurse-ui-rs", "target", profile, bin_name
+                )
+                if os.path.isfile(candidate):
+                    dev_candidates.append(candidate)
+
+        if dev_candidates:
+            return max(dev_candidates, key=os.path.getmtime)
+        return None
+
     @abstractmethod
     def spawn_gui_process(self, control_port: int) -> subprocess.Popen[bytes]:
-        """Spawns the isolated DearPyGui viewport child process."""
+        """Spawns the isolated GUI viewport child process (Rust GPUI or Dear PyGui fallback)."""
 
     @abstractmethod
     def stop_gui_process(
@@ -120,6 +171,12 @@ class LinuxOrchestrator(PlatformOrchestrator):
         )
 
     def spawn_gui_process(self, control_port: int) -> subprocess.Popen[bytes]:
+        rust_ui = self._resolve_rust_ui_binary()
+        if rust_ui is not None:
+            return subprocess.Popen(
+                [rust_ui, str(control_port)],
+                stdin=subprocess.DEVNULL,
+            )
         return subprocess.Popen(
             [
                 sys.executable,
@@ -298,6 +355,16 @@ class WindowsOrchestrator(PlatformOrchestrator):
         )
 
     def spawn_gui_process(self, control_port: int) -> subprocess.Popen[bytes]:
+        rust_ui = self._resolve_rust_ui_binary()
+        if rust_ui is not None:
+            return subprocess.Popen(
+                [rust_ui, str(control_port)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
         gui_exe, is_pythonw = self._resolve_pythonw()
         creationflags = 0 if is_pythonw else getattr(subprocess, "CREATE_NO_WINDOW", 0)
         # Always redirect stdin, stdout, and stderr to DEVNULL on Windows so
