@@ -1,79 +1,730 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
-use gpui::{
-    div, prelude::*, px, rgb, size, App, Application, Bounds, Context, SharedString,
-    TitlebarOptions, Window, WindowBounds, WindowOptions,
-};
+mod ipc;
+
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::group_box::{GroupBox, GroupBoxVariants as _};
+use gpui_kit::component::progress::Progress;
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectState};
+use gpui_kit::component::separator::Separator;
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
+use gpui_kit::component::tag::Tag;
+use gpui_kit::component::theme::{ActiveTheme as _, Theme, ThemeMode};
+use gpui_kit::component::{IndexPath, Sizable as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use ipc::{DaemonStatus, DeviceInfo, IpcBridge, format_bytes};
 
 const WINDOW_TITLE: &str = "Bind Curse";
 
-struct HelloWorldView {
-    control_port: SharedString,
-    pid: u32,
+fn build_ip_labels(local_ips: &[(String, String)], fallback_ip: &str) -> Vec<SharedString> {
+    if local_ips.is_empty() {
+        vec![format!("{}  [Principal]", fallback_ip).into()]
+    } else {
+        local_ips
+            .iter()
+            .map(|(label, ip)| format!("{}  [{}]", ip, label).into())
+            .collect()
+    }
 }
 
-impl Render for HelloWorldView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_col()
-            .size_full()
-            .justify_center()
-            .items_center()
-            .gap_3()
-            .bg(rgb(0x111318))
-            .text_color(rgb(0xe6edf3))
+fn find_ip_index(local_ips: &[(String, String)], selected_ip: &str) -> Option<IndexPath> {
+    let idx = local_ips
+        .iter()
+        .position(|(_, ip)| ip == selected_ip)
+        .unwrap_or(0);
+    Some(IndexPath::new(idx))
+}
+
+fn format_vu_db(level: f64) -> String {
+    if level > 1e-4 {
+        let db = 20.0 * level.log10();
+        format!("{:.1} dB ({:.0}%)", db, (level * 100.0).min(100.0))
+    } else {
+        "-inf dB".to_string()
+    }
+}
+
+fn now_unix_secs() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+struct BindCurseView {
+    bridge: IpcBridge,
+    status: DaemonStatus,
+    last_version: u64,
+    last_local_ips: Vec<(String, String)>,
+    copy_notice: Option<SharedString>,
+    ip_select: Entity<SelectState<SearchableVec<SharedString>>>,
+    mic_gain_slider: Entity<SliderState>,
+    monitor_vol_slider: Entity<SliderState>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl BindCurseView {
+    fn new(control_port: u16, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let (bridge, initial) = IpcBridge::start(control_port);
+        let initial_version = bridge.version();
+
+        let ip_items = build_ip_labels(&initial.local_ips, &initial.ip);
+        let ip_idx = find_ip_index(&initial.local_ips, &initial.ip);
+        let ip_select = cx.new(|cx| {
+            SelectState::new(SearchableVec::new(ip_items), ip_idx, window, cx)
+        });
+
+        let mic_gain_pct = (initial.mic_gain * 100.0).clamp(0.0, 250.0);
+        let monitor_vol_pct = (initial.monitor_volume * 100.0).clamp(0.0, 200.0);
+
+        let mic_gain_slider = cx.new(|_| {
+            SliderState::new()
+                .min(0.0)
+                .max(250.0)
+                .step(1.0)
+                .default_value(mic_gain_pct)
+        });
+        let monitor_vol_slider = cx.new(|_| {
+            SliderState::new()
+                .min(0.0)
+                .max(200.0)
+                .step(1.0)
+                .default_value(monitor_vol_pct)
+        });
+
+        let mut subscriptions = Vec::new();
+
+        subscriptions.push(cx.subscribe(
+            &ip_select,
+            |this, _state, event: &SelectEvent<SearchableVec<SharedString>>, cx| {
+                let SelectEvent::Confirm(Some(label)) = event else {
+                    return;
+                };
+                if let Some(ip) = label.split_whitespace().next() {
+                    let ip_str = ip.to_string();
+                    this.status.ip = ip_str.clone();
+                    this.copy_notice = None;
+                    this.bridge.mutate_optimistic(|s| s.ip = ip_str.clone());
+                    this.bridge.send_async(format!("SET_IP|{}", ip_str));
+                    cx.notify();
+                }
+            },
+        ));
+
+        subscriptions.push(cx.subscribe(
+            &mic_gain_slider,
+            |this, _slider, event: &SliderEvent, cx| {
+                let (SliderEvent::Change(val) | SliderEvent::Release(val)) = event;
+                let pct = val.end();
+                let gain = pct / 100.0;
+                this.status.mic_gain = gain;
+                this.bridge.mutate_optimistic(|s| s.mic_gain = gain);
+                this.bridge.send_async(format!("SET_GAIN|{:.1}", pct));
+                cx.notify();
+            },
+        ));
+
+        subscriptions.push(cx.subscribe(
+            &monitor_vol_slider,
+            |this, _slider, event: &SliderEvent, cx| {
+                let (SliderEvent::Change(val) | SliderEvent::Release(val)) = event;
+                let pct = val.end();
+                let vol = pct / 100.0;
+                this.status.monitor_volume = vol;
+                this.bridge.mutate_optimistic(|s| s.monitor_volume = vol);
+                this.bridge.send_async(format!("SET_MONITOR_VOL|{:.1}", pct));
+                cx.notify();
+            },
+        ));
+
+        let last_local_ips = initial.local_ips.clone();
+
+        // Lightweight event loop synced to IPC state version (0 redraws when idle)
+        cx.spawn_in(window, async move |weak_view, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(50))
+                    .await;
+
+                let keep_going = cx
+                    .update(|window, cx| {
+                        let Some(view) = weak_view.upgrade() else {
+                            return false;
+                        };
+                        let mut should_quit = false;
+                        view.update(cx, |this, cx| {
+                            if this.bridge.should_close() {
+                                should_quit = true;
+                                return;
+                            }
+                            let ver = this.bridge.version();
+                            if ver != this.last_version {
+                                this.last_version = ver;
+                                let next = this.bridge.snapshot();
+                                if next.should_close {
+                                    should_quit = true;
+                                    return;
+                                }
+                                this.apply_remote_status(next, window, cx);
+                            }
+                        });
+                        if should_quit {
+                            cx.quit();
+                            return false;
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        Self {
+            bridge,
+            status: initial,
+            last_version: initial_version,
+            last_local_ips,
+            copy_notice: None,
+            ip_select,
+            mic_gain_slider,
+            monitor_vol_slider,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    fn apply_remote_status(
+        &mut self,
+        next: DaemonStatus,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if next.local_ips != self.last_local_ips {
+            self.last_local_ips = next.local_ips.clone();
+            let labels = build_ip_labels(&next.local_ips, &next.ip);
+            let idx = find_ip_index(&next.local_ips, &next.ip);
+            self.ip_select.update(cx, |sel, cx| {
+                sel.set_items(SearchableVec::new(labels), window, cx);
+                sel.set_selected_index(idx, window, cx);
+            });
+        }
+
+        let gain_pct = (next.mic_gain * 100.0).clamp(0.0, 250.0);
+        if (self.mic_gain_slider.read(cx).value().end() - gain_pct).abs() > 1.5 {
+            self.mic_gain_slider.update(cx, |s, cx| {
+                s.set_value(gain_pct, window, cx);
+            });
+        }
+
+        let mon_pct = (next.monitor_volume * 100.0).clamp(0.0, 200.0);
+        if (self.monitor_vol_slider.read(cx).value().end() - mon_pct).abs() > 1.5 {
+            self.monitor_vol_slider.update(cx, |s, cx| {
+                s.set_value(mon_pct, window, cx);
+            });
+        }
+
+        self.status = next;
+        cx.notify();
+    }
+
+    fn render_connection_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let banner = format!(
+            "IP: {}    |    Puerto UDP: {}",
+            self.status.ip, self.status.udp_port
+        );
+        let copy_notice = self.copy_notice.clone();
+
+        GroupBox::new()
+            .id("connection-group")
+            .outline()
+            .title("CONEXIÓN PARA DISPOSITIVO MÓVIL (TRANSMISOR UDP)")
             .child(
-                div()
-                    .text_xl()
-                    .font_weight(gpui::FontWeight::BOLD)
-                    .child("Hello World — Bind Curse (GPUI)"),
+                v_flex()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(cx.theme().warning)
+                                    .child(banner),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("btn-hide-bg")
+                                            .small()
+                                            .label("Minimizar a 2do Plano")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.bridge.send_sync_and_stop("HIDE_BG");
+                                                cx.quit();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("btn-quit")
+                                            .small()
+                                            .danger()
+                                            .label("Apagar y Salir")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.bridge.send_sync_and_stop("STOP");
+                                                cx.quit();
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("Formato requerido: PCM 16-bit (s16le)  •  48000 Hz  •  Mono (1 canal)  •  Socket UDP"),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().text_sm().child("Interfaz de red:"))
+                            .child(
+                                div().w(px(260.0)).child(
+                                    Select::new(&self.ip_select)
+                                        .small()
+                                        .placeholder("Seleccionar IP"),
+                                ),
+                            )
+                            .child(
+                                Button::new("btn-copy-addr")
+                                    .small()
+                                    .label("Copiar IP:Puerto")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let target = format!(
+                                            "{}:{}",
+                                            this.status.ip, this.status.udp_port
+                                        );
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            target.clone(),
+                                        ));
+                                        this.copy_notice =
+                                            Some(format!("Copiado: {}", target).into());
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("btn-refresh-ips")
+                                    .small()
+                                    .label("Actualizar IPs")
+                                    .on_click(cx.listener(|this, _, _, _| {
+                                        this.bridge.send_async("REFRESH_IPS");
+                                    })),
+                            )
+                            .when_some(copy_notice, |el, msg| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().success)
+                                        .child(msg),
+                                )
+                            }),
+                    ),
             )
+    }
+
+    fn render_audio_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mic_tag = if self.status.virtual_mic_ready {
+            Tag::success()
+                .small()
+                .child(format!("ACTIVO — {}", self.status.device_label))
+        } else {
+            Tag::danger()
+                .small()
+                .child(format!("ERROR — {}", self.status.status_message))
+        };
+
+        let display_level = self
+            .status
+            .current_peak
+            .max(self.status.current_rms * 1.4)
+            .min(1.0);
+        let vu_pct = (display_level * 100.0) as f32;
+        let vu_label = format_vu_db(display_level);
+
+        let mic_gain_pct = (self.status.mic_gain * 100.0).round() as i32;
+        let monitor_vol_pct = (self.status.monitor_volume * 100.0).round() as i32;
+
+        GroupBox::new()
+            .id("audio-group")
+            .outline()
+            .title("MICRÓFONO VIRTUAL Y MONITOREO DE AUDIO")
             .child(
+                v_flex()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(div().text_sm().child("Estado del Micrófono:"))
+                                    .child(mic_tag),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!("Backend: {}", self.status.backend_name)),
+                            ),
+                    )
+                    .child(Separator::horizontal())
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_4()
+                            .child(
+                                Checkbox::new("chk-monitor")
+                                    .label("Escuchar micrófono por el output del sistema (Monitor)")
+                                    .checked(self.status.monitor_enabled)
+                                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                        let v = *checked;
+                                        this.status.monitor_enabled = v;
+                                        this.bridge.mutate_optimistic(|s| s.monitor_enabled = v);
+                                        this.bridge.send_async(format!(
+                                            "SET_MONITOR|{}",
+                                            if v { 1 } else { 0 }
+                                        ));
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Checkbox::new("chk-mute")
+                                    .label("Silenciar micrófono virtual (Mute)")
+                                    .checked(self.status.mic_muted)
+                                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                        let v = *checked;
+                                        this.status.mic_muted = v;
+                                        this.bridge.mutate_optimistic(|s| s.mic_muted = v);
+                                        this.bridge.send_async(format!(
+                                            "SET_MUTE|{}",
+                                            if v { 1 } else { 0 }
+                                        ));
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        Checkbox::new("chk-keep-bg")
+                            .label("Mantener activo en segundo plano al cerrar la ventana (ahorro de GPU/CPU)")
+                            .checked(self.status.keep_in_background)
+                            .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                let v = *checked;
+                                this.status.keep_in_background = v;
+                                this.bridge
+                                    .mutate_optimistic(|s| s.keep_in_background = v);
+                                this.bridge.send_async(format!(
+                                    "SET_KEEP_BG|{}",
+                                    if v { 1 } else { 0 }
+                                ));
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_4()
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .flex_1()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .w(px(130.0))
+                                            .child(format!("Ganancia Mic: {}%", mic_gain_pct)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .child(Slider::new(&self.mic_gain_slider)),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .flex_1()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .w(px(145.0))
+                                            .child(format!("Vol. Monitor: {}%", monitor_vol_pct)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .child(Slider::new(&self.monitor_vol_slider)),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().text_sm().child("Nivel de Entrada:"))
+                            .child(
+                                div().flex_1().child(
+                                    Progress::new("vu-progress").value(vu_pct),
+                                ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .w(px(110.0))
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(vu_label),
+                            )
+                            .child(
+                                Button::new("btn-test-tone")
+                                    .small()
+                                    .label("Probar Tono UDP")
+                                    .on_click(cx.listener(|this, _, _, _| {
+                                        this.bridge.send_async("TEST_TONE");
+                                    })),
+                            )
+                            .child(
+                                Button::new("btn-recreate-mic")
+                                    .small()
+                                    .label("Reiniciar Mic")
+                                    .on_click(cx.listener(|this, _, _, _| {
+                                        this.bridge.send_async("RECREATE_MIC");
+                                    })),
+                            ),
+                    ),
+            )
+    }
+
+    fn render_device_row(
+        &self,
+        dev: &DeviceInfo,
+        idx: usize,
+        now: f64,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let display_name = if !dev.display_name.is_empty() {
+            dev.display_name.clone()
+        } else if !dev.address.is_empty() {
+            dev.address.clone()
+        } else {
+            dev.ip.clone()
+        };
+
+        let status_tag = if dev.blocked {
+            Tag::danger().small().child("BLOQUEADO")
+        } else if dev.state == "DESCONECTADO" {
+            Tag::secondary().small().child("DESCONECTADO")
+        } else if dev.active && dev.packets > 0 {
+            Tag::success().small().child("TRANSMITIENDO")
+        } else if dev.active {
+            Tag::info().small().child("ENLAZADO")
+        } else {
+            Tag::secondary().small().child("INACTIVO")
+        };
+
+        let peak_pct = (dev.peak_level.clamp(0.0, 1.0) * 100.0) as f32;
+        let rate = format!("{:.0} kbps ({:.0} pkt/s)", dev.kbps, dev.pps);
+        let loss = if dev.lost > 0 {
+            format!(", {} perd", dev.lost)
+        } else {
+            String::new()
+        };
+        let traffic = format!("{} ({} pkts{})", format_bytes(dev.bytes), dev.packets, loss);
+        let ago = format!("hace {:.1}s", (now - dev.last_seen).max(0.0));
+        let ip_for_btn = dev.ip.clone();
+        let btn_label = if dev.blocked { "Permitir" } else { "Bloquear" };
+
+        h_flex()
+            .id(("dev-row", idx))
+            .items_center()
+            .gap_2()
+            .py_1()
+            .px_2()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .text_xs()
+            .child(div().w(px(160.0)).truncate().child(display_name))
+            .child(div().w(px(110.0)).child(status_tag))
+            .child(
+                h_flex()
+                    .w(px(110.0))
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div().flex_1().child(
+                            Progress::new(("dev-vu", idx))
+                                .value(peak_pct)
+                                .small(),
+                        ),
+                    )
+                    .child(div().w(px(30.0)).child(format!("{:.0}%", peak_pct))),
+            )
+            .child(div().w(px(130.0)).truncate().child(rate))
+            .child(div().flex_1().truncate().child(traffic))
+            .child(div().w(px(72.0)).child(ago))
+            .child(
+                Button::new(("dev-block-btn", idx))
+                    .xsmall()
+                    .label(btn_label)
+                    .on_click(cx.listener(move |this, _, _, _| {
+                        this.bridge
+                            .send_async(format!("TOGGLE_BLOCK|{}", ip_for_btn));
+                    })),
+            )
+    }
+
+    fn render_devices_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let now = now_unix_secs();
+        let traffic_summary = format!(
+            "Total: {} paquetes ({})",
+            self.status.total_packets,
+            format_bytes(self.status.total_bytes)
+        );
+
+        let mut rows_container = v_flex().w_full();
+        if self.status.devices.is_empty() {
+            rows_container = rows_container.child(
                 div()
+                    .py_4()
+                    .px_2()
                     .text_sm()
-                    .text_color(rgb(0x8b949e))
+                    .text_color(cx.theme().muted_foreground)
                     .child(format!(
-                        "IPC port: {}  |  Rust UI PID: {}",
-                        self.control_port, self.pid
+                        "Esperando paquetes UDP en puerto {}...",
+                        self.status.udp_port
                     )),
+            );
+        } else {
+            for (idx, dev) in self.status.devices.iter().enumerate() {
+                rows_container =
+                    rows_container.child(self.render_device_row(dev, idx, now, cx));
+            }
+        }
+
+        GroupBox::new()
+            .id("devices-group")
+            .outline()
+            .title("DISPOSITIVOS CONECTADOS (CLIENTES UDP)")
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(traffic_summary),
+                            )
+                            .child(
+                                Button::new("btn-clear-inactive")
+                                    .small()
+                                    .label("Limpiar Inactivos")
+                                    .on_click(cx.listener(|this, _, _, _| {
+                                        this.bridge.send_async("CLEAR_INACTIVE");
+                                    })),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .py_1()
+                            .px_2()
+                            .bg(cx.theme().secondary)
+                            .rounded(px(4.0))
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(div().w(px(160.0)).child("Dispositivo"))
+                            .child(div().w(px(110.0)).child("Estado"))
+                            .child(div().w(px(110.0)).child("Nivel"))
+                            .child(div().w(px(130.0)).child("Velocidad"))
+                            .child(div().flex_1().child("Datos Recibidos"))
+                            .child(div().w(px(72.0)).child("Señal"))
+                            .child(div().w(px(64.0)).child("Acción")),
+                    )
+                    .child(rows_container),
+            )
+    }
+}
+
+impl Render for BindCurseView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .child(
+                v_flex()
+                    .size_full()
+                    .p_3()
+                    .gap_3()
+                    .overflow_y_scrollbar()
+                    .child(self.render_connection_section(cx))
+                    .child(self.render_audio_section(cx))
+                    .child(self.render_devices_section(cx)),
             )
     }
 }
 
 fn main() {
-    let control_port: SharedString = std::env::args()
+    let control_port: u16 = std::env::args()
         .nth(1)
-        .unwrap_or_else(|| "sin puerto (standalone)".to_string())
-        .into();
-    let pid = std::process::id();
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(5006);
 
-    Application::new().run(move |cx: &mut App| {
-        cx.on_window_closed(|cx| {
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
-        })
-        .detach();
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .run(move |cx: &mut App| {
+            gpui_kit::init(cx);
+            Theme::change(ThemeMode::Dark, None, cx);
 
-        let bounds = Bounds::centered(None, size(px(520.0), px(320.0)), cx);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(TitlebarOptions {
-                title: Some(WINDOW_TITLE.into()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-
-        cx.open_window(options, |_, cx| {
-            cx.new(|_| HelloWorldView {
-                control_port: control_port.clone(),
-                pid,
+            cx.on_window_closed(|cx, _| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
             })
-        })
-        .expect("Failed to open BindCurse GPUI window");
+            .detach();
 
-        cx.activate(true);
-    });
+            let bounds = Bounds::centered(None, size(px(900.0), px(680.0)), cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some(WINDOW_TITLE.into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+
+            gpui_kit::open_window(options, cx, move |window, cx| {
+                cx.new(|cx| BindCurseView::new(control_port, window, cx))
+            })
+            .detach_and_log_err(cx);
+
+            cx.activate(true);
+        });
 }
