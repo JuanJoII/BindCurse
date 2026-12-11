@@ -1,8 +1,10 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+mod bg_field;
 mod ipc;
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
@@ -18,6 +20,7 @@ use gpui_kit::component::{IndexPath, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use bg_field::{FieldShape, ReactiveFieldRenderer};
 use ipc::{DaemonStatus, DeviceInfo, IpcBridge, format_bytes};
 
 const WINDOW_TITLE: &str = "Bind Curse";
@@ -57,6 +60,63 @@ fn now_unix_secs() -> f64 {
         .unwrap_or(0.0)
 }
 
+struct ReactiveBgView {
+    renderer: ReactiveFieldRenderer,
+    image: Arc<RenderImage>,
+    prev_image: Option<Arc<RenderImage>>,
+}
+
+impl ReactiveBgView {
+    fn new(shape: FieldShape, window: &Window) -> Self {
+        let renderer = ReactiveFieldRenderer::new(shape);
+        let vp = window.viewport_size();
+        let aspect = if f32::from(vp.height) > 1.0 {
+            f32::from(vp.width) / f32::from(vp.height)
+        } else {
+            900.0 / 680.0
+        };
+        let image = renderer.render_frame(aspect);
+        Self {
+            renderer,
+            image,
+            prev_image: None,
+        }
+    }
+
+    fn tick(
+        &mut self,
+        dt: f32,
+        mic_level: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let active = self.renderer.step(dt, mic_level);
+        let vp = window.viewport_size();
+        let aspect = if f32::from(vp.height) > 1.0 {
+            f32::from(vp.width) / f32::from(vp.height)
+        } else {
+            900.0 / 680.0
+        };
+        let next_img = self.renderer.render_frame(aspect);
+        if let Some(old_img) = self.prev_image.take() {
+            let _ = window.drop_image(old_img);
+        }
+        let replaced = std::mem::replace(&mut self.image, next_img);
+        self.prev_image = Some(replaced);
+        cx.notify();
+        active
+    }
+}
+
+impl Render for ReactiveBgView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .absolute()
+            .inset_0()
+            .child(img(self.image.clone()).size_full().object_fit(ObjectFit::Fill))
+    }
+}
+
 struct BindCurseView {
     bridge: IpcBridge,
     status: DaemonStatus,
@@ -66,6 +126,7 @@ struct BindCurseView {
     ip_select: Entity<SelectState<SearchableVec<SharedString>>>,
     mic_gain_slider: Entity<SliderState>,
     monitor_vol_slider: Entity<SliderState>,
+    bg_view: Entity<ReactiveBgView>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -144,46 +205,75 @@ impl BindCurseView {
         ));
 
         let last_local_ips = initial.local_ips.clone();
+        let bg_view = cx.new(|_| ReactiveBgView::new(FieldShape::Rise, window));
+        let bg_view_for_loop = bg_view.clone();
 
-        // Lightweight event loop synced to IPC state version (0 redraws when idle)
+        // Adaptive IPC sync + isolated reactive background entity loop:
+        // Only notifies BindCurseView when IPC status changes; only notifies
+        // ReactiveBgView on animation ticks (~30 FPS active audio, ~15 FPS calm breathing).
         cx.spawn_in(window, async move |weak_view, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(50))
-                    .await;
+            let mut last_tick = Instant::now();
+            let mut next_delay = Duration::from_millis(66);
 
-                let keep_going = cx
-                    .update(|window, cx| {
-                        let Some(view) = weak_view.upgrade() else {
-                            return false;
-                        };
-                        let mut should_quit = false;
-                        view.update(cx, |this, cx| {
-                            if this.bridge.should_close() {
+            loop {
+                cx.background_executor().timer(next_delay).await;
+                let now = Instant::now();
+                let dt = now.duration_since(last_tick).as_secs_f32();
+                last_tick = now;
+
+                let step_result = cx.update(|window, cx| {
+                    let Some(view) = weak_view.upgrade() else {
+                        return (false, false);
+                    };
+                    let mut should_quit = false;
+                    let mut mic_level = 0.0f32;
+
+                    view.update(cx, |this, cx| {
+                        if this.bridge.should_close() {
+                            should_quit = true;
+                            return;
+                        }
+                        let ver = this.bridge.version();
+                        if ver != this.last_version {
+                            this.last_version = ver;
+                            let next = this.bridge.snapshot();
+                            if next.should_close {
                                 should_quit = true;
                                 return;
                             }
-                            let ver = this.bridge.version();
-                            if ver != this.last_version {
-                                this.last_version = ver;
-                                let next = this.bridge.snapshot();
-                                if next.should_close {
-                                    should_quit = true;
-                                    return;
-                                }
-                                this.apply_remote_status(next, window, cx);
-                            }
-                        });
-                        if should_quit {
-                            cx.quit();
-                            return false;
+                            this.apply_remote_status(next, window, cx);
                         }
-                        true
-                    })
-                    .unwrap_or(false);
 
-                if !keep_going {
-                    break;
+                        mic_level = if this.status.mic_muted {
+                            0.0
+                        } else {
+                            this.status
+                                .current_peak
+                                .max(this.status.current_rms * 1.45)
+                                .min(1.0) as f32
+                        };
+                    });
+
+                    if should_quit {
+                        cx.quit();
+                        return (false, false);
+                    }
+
+                    let audio_active = bg_view_for_loop
+                        .update(cx, |bg, cx| bg.tick(dt, mic_level, window, cx));
+
+                    (true, audio_active)
+                });
+
+                match step_result {
+                    Ok((true, active)) => {
+                        next_delay = if active {
+                            Duration::from_millis(33)
+                        } else {
+                            Duration::from_millis(66)
+                        };
+                    }
+                    _ => break,
                 }
             }
         })
@@ -198,6 +288,7 @@ impl BindCurseView {
             ip_select,
             mic_gain_slider,
             monitor_vol_slider,
+            bg_view,
             _subscriptions: subscriptions,
         }
     }
@@ -246,6 +337,7 @@ impl BindCurseView {
         GroupBox::new()
             .id("connection-group")
             .outline()
+            .bg(cx.theme().background.opacity(0.68))
             .title("CONEXIÓN PARA DISPOSITIVO MÓVIL (TRANSMISOR UDP)")
             .child(
                 v_flex()
@@ -366,6 +458,7 @@ impl BindCurseView {
         GroupBox::new()
             .id("audio-group")
             .outline()
+            .bg(cx.theme().background.opacity(0.68))
             .title("MICRÓFONO VIRTUAL Y MONITOREO DE AUDIO")
             .child(
                 v_flex()
@@ -626,6 +719,7 @@ impl BindCurseView {
         GroupBox::new()
             .id("devices-group")
             .outline()
+            .bg(cx.theme().background.opacity(0.68))
             .title("DISPOSITIVOS CONECTADOS (CLIENTES UDP)")
             .child(
                 v_flex()
@@ -675,11 +769,14 @@ impl BindCurseView {
 impl Render for BindCurseView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
+            .relative()
             .size_full()
-            .bg(cx.theme().background)
+            .bg(rgb(0x0b0f17))
             .text_color(cx.theme().foreground)
+            .child(self.bg_view.clone())
             .child(
                 v_flex()
+                    .relative()
                     .size_full()
                     .p_3()
                     .gap_3()

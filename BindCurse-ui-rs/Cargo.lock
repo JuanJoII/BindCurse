@@ -638,8 +638,10 @@ name = "bindcurse-ui"
 version = "0.1.0"
 dependencies = [
  "gpui-kit",
+ "image",
  "serde",
  "serde_json",
+ "smallvec",
 ]
 
 [[package]]

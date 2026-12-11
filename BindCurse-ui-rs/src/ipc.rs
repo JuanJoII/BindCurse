@@ -255,6 +255,7 @@ impl IpcBridge {
 
                     while !stop_flag.load(Ordering::Relaxed) {
                         let poll_started = Instant::now();
+                        let mut audio_active = false;
                         match client.fetch_status() {
                             Some(mut next) => {
                                 failures = 0;
@@ -263,6 +264,8 @@ impl IpcBridge {
                                     version.fetch_add(1, Ordering::Release);
                                     break;
                                 }
+                                audio_active = !next.mic_muted
+                                    && (next.current_peak > 0.002 || next.current_rms > 0.002);
 
                                 let mut guard = shared.lock().unwrap();
                                 // Preserve optimistic user toggles/sliders for 350ms
@@ -295,12 +298,13 @@ impl IpcBridge {
                             }
                         }
 
-                        // Sleep in 20ms slices so shutdown is responsive
-                        for _ in 0..4 {
+                        // Adaptive poll rate: ~30 Hz while voice/audio is active, ~12.5 Hz when silent
+                        let (slices, slice_ms) = if audio_active { (2, 16) } else { (4, 20) };
+                        for _ in 0..slices {
                             if stop_flag.load(Ordering::Relaxed) {
                                 break;
                             }
-                            std::thread::sleep(Duration::from_millis(20));
+                            std::thread::sleep(Duration::from_millis(slice_ms));
                         }
                     }
                 })
