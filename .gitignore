@@ -9,4 +9,7 @@ wheels/
 # Virtual environments
 .venv
 
+# Rust UI build artifacts
+BindCurse-ui-rs/target/
+
 .vscode/

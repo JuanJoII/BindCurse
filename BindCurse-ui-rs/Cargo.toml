@@ -1,0 +1,8 @@
+[package]
+name = "bindcurse-ui"
+version = "0.1.0"
+edition = "2021"
+description = "BindCurse native desktop UI powered by GPUI"
+
+[dependencies]
+gpui = "0.2.2"
