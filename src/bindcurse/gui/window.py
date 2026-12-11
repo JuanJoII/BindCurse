@@ -14,15 +14,18 @@ import dearpygui.dearpygui as dpg
 from bindcurse.core import get_orchestrator
 from bindcurse.gui.helpers import format_bytes, terminate_dpg_glfw
 from bindcurse.gui.theme import create_danger_button_theme, setup_theme_and_fonts
-from bindcurse.services.network.ipc import send_ipc_command
+from bindcurse.services.network.ipc import IPCClient
 
 _COALESCED_COMMANDS = {"SET_GAIN", "SET_MONITOR_VOL"}
+_ACTIVE_FRAME_INTERVAL = 1.0 / 60.0
+_MINIMIZED_FRAME_INTERVAL = 0.1
+_UI_UPDATE_INTERVAL = 0.05
 
 
 class GuiSessionWindow:
     """
     Runs the Dear PyGui viewport inside an isolated child process.
-    Communicates with the background VirtualMicApp daemon over local IPC.
+    Communicates with the background VirtualMicApp daemon over persistent local IPC.
     When the window closes, the child process exits so the OS kernel reclaims 100%
     of the OpenGL/DirectX, GLFW/Win32, and DearPyGui heap allocations.
     """
@@ -33,18 +36,32 @@ class GuiSessionWindow:
         self._large_font: int | str | None = None
         self._known_table_ips: list[str] = []
         self._closing: bool = False
+        self._stop_event = threading.Event()
         self._consecutive_ipc_failures: int = 0
         self._state_lock = threading.Lock()
         self._last_user_mutation: float = 0.0
+        self._ip_list_dirty: bool = False
 
-        # Coalescing async command queue (avoids spawning hundreds of threads/sockets on slider drag)
+        # Dirty-checking caches to skip redundant DearPyGui C++ mutations
+        self._last_mic_ui: tuple[bool, str, str, str] | None = None
+        self._last_vu_overlay: str | None = None
+        self._last_vu_value: float = -1.0
+        self._vu_silent_frames: int = 120
+        self._last_traffic: tuple[int, int] | None = None
+        self._last_device_ui: dict[str, tuple[Any, ...]] = {}
+
+        # Persistent keep-alive IPC clients (1 for polling, 1 for user commands)
+        self._poll_ipc = IPCClient(self.control_port, timeout=0.8)
+        self._cmd_ipc = IPCClient(self.control_port, timeout=1.5)
+
+        # Coalescing async command queue (avoids spawning threads/sockets on UI actions)
         self._cmd_lock = threading.Lock()
         self._cmd_event = threading.Event()
         self._pending_coalesced: dict[str, str] = {}
         self._pending_ordered: deque[str] = deque()
 
         # Initial snapshot from daemon
-        state = send_ipc_command(self.control_port, "STATUS") or {}
+        state = self._poll_ipc.send("STATUS") or {}
         self._latest_state: dict[str, Any] = dict(state)
         self.udp_port: int = int(state.get("udp_port", self.control_port - 1))
         self.selected_ip: str = str(state.get("ip", "127.0.0.1"))
@@ -62,7 +79,7 @@ class GuiSessionWindow:
         self._initial_state: dict[str, Any] = state
 
     def _ipc(self, command: str) -> dict[str, Any]:
-        return send_ipc_command(self.control_port, command) or {}
+        return self._cmd_ipc.send(command) or {}
 
     def _send_async_ipc(self, command: str) -> None:
         prefix = command.split("|", 1)[0].strip().upper()
@@ -75,7 +92,7 @@ class GuiSessionWindow:
 
     def _cmd_worker(self) -> None:
         while not self._closing:
-            self._cmd_event.wait(timeout=0.1)
+            self._cmd_event.wait()
             self._cmd_event.clear()
             while not self._closing:
                 cmd: str | None = None
@@ -87,8 +104,9 @@ class GuiSessionWindow:
                         cmd = self._pending_coalesced.pop(key)
                 if cmd is None:
                     break
-                resp = send_ipc_command(self.control_port, cmd)
+                resp = self._cmd_ipc.send(cmd)
                 if isinstance(resp, dict):
+                    prefix = cmd.split("|", 1)[0].strip().upper()
                     with self._state_lock:
                         for k in (
                             "monitor_enabled",
@@ -97,14 +115,22 @@ class GuiSessionWindow:
                             "mic_gain",
                             "monitor_volume",
                             "ip",
+                            "local_ips",
+                            "virtual_mic_ready",
+                            "device_label",
+                            "backend_name",
+                            "status_message",
+                            "devices",
                         ):
                             if k in resp:
                                 self._latest_state[k] = resp[k]
+                        if prefix == "REFRESH_IPS":
+                            self._ip_list_dirty = True
 
     def _poll_worker(self) -> None:
         while not self._closing:
             poll_started = time.monotonic()
-            state = send_ipc_command(self.control_port, "STATUS")
+            state = self._poll_ipc.send("STATUS")
             if state is not None:
                 with self._state_lock:
                     # If the user mutated a toggle while this STATUS poll was in flight
@@ -124,6 +150,7 @@ class GuiSessionWindow:
                     self._consecutive_ipc_failures = 0
                 if state.get("should_close"):
                     self._closing = True
+                    self._stop_event.set()
                     try:
                         dpg.stop_dearpygui()
                     except Exception:
@@ -133,22 +160,25 @@ class GuiSessionWindow:
                 self._consecutive_ipc_failures += 1
                 if self._consecutive_ipc_failures > 50:
                     self._closing = True
+                    self._stop_event.set()
                     try:
                         dpg.stop_dearpygui()
                     except Exception:
                         pass
                     break
-            time.sleep(0.08)
+            self._stop_event.wait(timeout=0.08)
 
     def _refresh_ips_callback(self) -> None:
-        resp = self._ipc("REFRESH_IPS")
-        raw_ips = resp.get("local_ips")
+        self._send_async_ipc("REFRESH_IPS")
+
+    def _apply_refreshed_ips(self, state: dict[str, Any]) -> None:
+        raw_ips = state.get("local_ips")
         if isinstance(raw_ips, list) and raw_ips:
             self.local_ips = [
                 (str(item[0]), str(item[1])) for item in raw_ips if len(item) >= 2
             ]
         self.selected_ip = str(
-            resp.get("ip", self.local_ips[0][1] if self.local_ips else "127.0.0.1")
+            state.get("ip", self.local_ips[0][1] if self.local_ips else "127.0.0.1")
         )
         items = [f"{ip}  [{label}]" for label, ip in self.local_ips]
         if dpg.does_item_exist("ip_combo"):
@@ -220,66 +250,56 @@ class GuiSessionWindow:
         self._send_async_ipc(f"SET_MONITOR_VOL|{val}")
 
     def _on_recreate_mic(self) -> None:
-        resp = self._ipc("RECREATE_MIC")
-        if resp:
-            with self._state_lock:
-                self._last_user_mutation = time.monotonic()
-                self._latest_state.update(resp)
-            self._update_mic_status_ui(resp)
+        self._send_async_ipc("RECREATE_MIC")
 
     def _on_test_tone(self) -> None:
         self._send_async_ipc("TEST_TONE")
 
     def _on_hide_to_background(self) -> None:
         self._closing = True
+        self._stop_event.set()
         self._cmd_event.set()
         self._ipc("HIDE_BG")
         dpg.stop_dearpygui()
 
     def _on_quit_completely(self) -> None:
         self._closing = True
+        self._stop_event.set()
         self._cmd_event.set()
         self._ipc("STOP")
         dpg.stop_dearpygui()
 
     def _on_clear_inactive(self) -> None:
-        resp = self._ipc("CLEAR_INACTIVE")
-        devices = resp.get("devices")
-        if isinstance(devices, list):
-            with self._state_lock:
-                self._latest_state["devices"] = devices
-            self._rebuild_devices_table(devices)
+        self._send_async_ipc("CLEAR_INACTIVE")
 
     def _on_toggle_block_device(
         self, _sender: int, _app_data: object, user_data: str
     ) -> None:
-        resp = self._ipc(f"TOGGLE_BLOCK|{user_data}")
-        devices = resp.get("devices")
-        if isinstance(devices, list):
-            with self._state_lock:
-                self._latest_state["devices"] = devices
-            self._rebuild_devices_table(devices)
+        self._send_async_ipc(f"TOGGLE_BLOCK|{user_data}")
 
     def _update_mic_status_ui(self, state: dict[str, Any]) -> None:
+        mic_tuple = (
+            bool(state.get("virtual_mic_ready", False)),
+            str(state.get("device_label", "-")),
+            str(state.get("status_message", "Iniciando...")),
+            str(state.get("backend_name", "No inicializado")),
+        )
+        if mic_tuple == self._last_mic_ui:
+            return
+        self._last_mic_ui = mic_tuple
+
         if not dpg.does_item_exist("mic_status_text"):
             return
-        if state.get("virtual_mic_ready"):
-            dpg.set_value(
-                "mic_status_text", f"ACTIVO — {state.get('device_label', '-')}"
-            )
+        ready, device_label, status_msg, backend_name = mic_tuple
+        if ready:
+            dpg.set_value("mic_status_text", f"ACTIVO — {device_label}")
             dpg.configure_item("mic_status_text", color=(80, 230, 130, 255))
         else:
-            dpg.set_value(
-                "mic_status_text",
-                f"ERROR — {state.get('status_message', 'Iniciando...')}",
-            )
+            dpg.set_value("mic_status_text", f"ERROR — {status_msg}")
             dpg.configure_item("mic_status_text", color=(255, 95, 95, 255))
 
         if dpg.does_item_exist("backend_text"):
-            dpg.set_value(
-                "backend_text",
-                f"Backend: {state.get('backend_name', 'No inicializado')}",
-            )
+            dpg.set_value("backend_text", f"Backend: {backend_name}")
 
     @staticmethod
     def _device_status_label(
@@ -304,6 +324,7 @@ class GuiSessionWindow:
             dpg.delete_item(child)
 
         self._known_table_ips = [str(d.get("ip", "")) for d in devices]
+        self._last_device_ui.clear()
 
         if not devices:
             with dpg.table_row(parent="devices_table"):
@@ -576,14 +597,20 @@ class GuiSessionWindow:
     def _update_frame(self) -> None:
         with self._state_lock:
             state = dict(self._latest_state)
+            ip_list_dirty = self._ip_list_dirty
+            self._ip_list_dirty = False
 
         if not state:
             return
 
         if state.get("should_close"):
             self._closing = True
+            self._stop_event.set()
             dpg.stop_dearpygui()
             return
+
+        if ip_list_dirty:
+            self._apply_refreshed_ips(state)
 
         self._update_mic_status_ui(state)
 
@@ -609,27 +636,48 @@ class GuiSessionWindow:
         peak = float(state.get("current_peak", 0.0))
         rms = float(state.get("current_rms", 0.0))
         display_level = min(1.0, max(peak, rms * 1.4))
-        self.level_history.append(display_level)
 
-        if dpg.does_item_exist("vu_meter_bar"):
-            if rms > 1e-4:
-                db = 20.0 * math.log10(rms)
-                overlay = f"{db:.1f} dBFS ({int(display_level * 100)}%)"
-            else:
-                overlay = "-inf dBFS (0%)"
-            dpg.set_value("vu_meter_bar", display_level)
-            dpg.configure_item("vu_meter_bar", overlay=overlay)
+        if display_level > 1e-4:
+            self._vu_silent_frames = 0
+            self.level_history.append(display_level)
+            plot_dirty = True
+        elif self._vu_silent_frames < 120:
+            self._vu_silent_frames += 1
+            self.level_history.append(0.0)
+            plot_dirty = True
+        else:
+            plot_dirty = False
 
-        if dpg.does_item_exist("vu_history_plot"):
+        if rms > 1e-4:
+            db = 20.0 * math.log10(rms)
+            overlay = f"{db:.1f} dBFS ({int(display_level * 100)}%)"
+        else:
+            overlay = "-inf dBFS (0%)"
+
+        if (
+            overlay != self._last_vu_overlay
+            or abs(display_level - self._last_vu_value) > 0.002
+        ):
+            self._last_vu_overlay = overlay
+            self._last_vu_value = display_level
+            if dpg.does_item_exist("vu_meter_bar"):
+                dpg.set_value("vu_meter_bar", display_level)
+                dpg.configure_item("vu_meter_bar", overlay=overlay)
+
+        if plot_dirty and dpg.does_item_exist("vu_history_plot"):
             dpg.set_value("vu_history_plot", list(self.level_history))
 
-        if dpg.does_item_exist("total_traffic_text"):
-            total_packets = int(state.get("total_packets", 0))
-            total_bytes = int(state.get("total_bytes", 0))
-            dpg.set_value(
-                "total_traffic_text",
-                f"Total: {total_packets} paquetes ({format_bytes(total_bytes)})",
-            )
+        traffic = (
+            int(state.get("total_packets", 0)),
+            int(state.get("total_bytes", 0)),
+        )
+        if traffic != self._last_traffic:
+            self._last_traffic = traffic
+            if dpg.does_item_exist("total_traffic_text"):
+                dpg.set_value(
+                    "total_traffic_text",
+                    f"Total: {traffic[0]} paquetes ({format_bytes(traffic[1])})",
+                )
 
         raw_devices = state.get("devices")
         devices: list[dict[str, Any]] = (
@@ -644,42 +692,80 @@ class GuiSessionWindow:
                 ip = str(dev.get("ip", ""))
                 ip_tag = ip.replace(".", "_")
                 display_name = str(dev.get("display_name") or dev.get("address") or ip)
-                if dpg.does_item_exist(f"dev_addr_{ip_tag}"):
-                    dpg.set_value(f"dev_addr_{ip_tag}", display_name)
-                if dpg.does_item_exist(f"dev_status_{ip_tag}"):
-                    status_str, status_color = self._device_status_label(dev)
-                    dpg.set_value(f"dev_status_{ip_tag}", status_str)
-                    dpg.configure_item(f"dev_status_{ip_tag}", color=status_color)
-                if dpg.does_item_exist(f"dev_level_{ip_tag}"):
-                    lvl = min(1.0, float(dev.get("peak_level", 0.0)))
-                    dpg.set_value(f"dev_level_{ip_tag}", lvl)
-                    dpg.configure_item(
-                        f"dev_level_{ip_tag}", overlay=f"{int(lvl * 100)}%"
-                    )
-                if dpg.does_item_exist(f"dev_rate_{ip_tag}"):
-                    kbps = float(dev.get("kbps", 0.0))
-                    pps = float(dev.get("pps", 0.0))
-                    dpg.set_value(
-                        f"dev_rate_{ip_tag}",
-                        f"{kbps:.0f} kbps ({pps:.0f} pkt/s)",
-                    )
-                if dpg.does_item_exist(f"dev_bytes_{ip_tag}"):
-                    lost = int(dev.get("lost", 0))
-                    packets = int(dev.get("packets", 0))
-                    bytes_rx = int(dev.get("bytes", 0))
-                    loss_str = f", {lost} perd" if lost > 0 else ""
-                    dpg.set_value(
-                        f"dev_bytes_{ip_tag}",
-                        f"{format_bytes(bytes_rx)} ({packets} pkts{loss_str})",
-                    )
-                if dpg.does_item_exist(f"dev_ago_{ip_tag}"):
-                    last_seen = float(dev.get("last_seen", now))
-                    ago = max(0.0, now - last_seen)
-                    dpg.set_value(f"dev_ago_{ip_tag}", f"hace {ago:.1f}s")
+                status_str, status_color = self._device_status_label(dev)
+                lvl = min(1.0, float(dev.get("peak_level", 0.0)))
+                lvl_pct = int(lvl * 100)
+                kbps = int(round(float(dev.get("kbps", 0.0))))
+                pps = int(round(float(dev.get("pps", 0.0))))
+                lost = int(dev.get("lost", 0))
+                packets = int(dev.get("packets", 0))
+                bytes_rx = int(dev.get("bytes", 0))
+                last_seen = float(dev.get("last_seen", now))
+                ago_str = f"hace {max(0.0, now - last_seen):.1f}s"
+                blocked = bool(dev.get("blocked", False))
+
+                row_sig = (
+                    display_name,
+                    status_str,
+                    lvl_pct,
+                    kbps,
+                    pps,
+                    lost,
+                    packets,
+                    bytes_rx,
+                    ago_str,
+                    blocked,
+                )
+                prev_sig = self._last_device_ui.get(ip)
+                if row_sig == prev_sig:
+                    continue
+                self._last_device_ui[ip] = row_sig
+
+                if prev_sig is None or prev_sig[0] != display_name:
+                    if dpg.does_item_exist(f"dev_addr_{ip_tag}"):
+                        dpg.set_value(f"dev_addr_{ip_tag}", display_name)
+                if prev_sig is None or prev_sig[1] != status_str:
+                    if dpg.does_item_exist(f"dev_status_{ip_tag}"):
+                        dpg.set_value(f"dev_status_{ip_tag}", status_str)
+                        dpg.configure_item(f"dev_status_{ip_tag}", color=status_color)
+                if prev_sig is None or prev_sig[2] != lvl_pct:
+                    if dpg.does_item_exist(f"dev_level_{ip_tag}"):
+                        dpg.set_value(f"dev_level_{ip_tag}", lvl)
+                        dpg.configure_item(
+                            f"dev_level_{ip_tag}", overlay=f"{lvl_pct}%"
+                        )
+                if prev_sig is None or prev_sig[3] != kbps or prev_sig[4] != pps:
+                    if dpg.does_item_exist(f"dev_rate_{ip_tag}"):
+                        dpg.set_value(
+                            f"dev_rate_{ip_tag}",
+                            f"{kbps} kbps ({pps} pkt/s)",
+                        )
+                if (
+                    prev_sig is None
+                    or prev_sig[5] != lost
+                    or prev_sig[6] != packets
+                    or prev_sig[7] != bytes_rx
+                ):
+                    if dpg.does_item_exist(f"dev_bytes_{ip_tag}"):
+                        loss_str = f", {lost} perd" if lost > 0 else ""
+                        dpg.set_value(
+                            f"dev_bytes_{ip_tag}",
+                            f"{format_bytes(bytes_rx)} ({packets} pkts{loss_str})",
+                        )
+                if prev_sig is None or prev_sig[8] != ago_str:
+                    if dpg.does_item_exist(f"dev_ago_{ip_tag}"):
+                        dpg.set_value(f"dev_ago_{ip_tag}", ago_str)
+                if prev_sig is None or prev_sig[9] != blocked:
+                    if dpg.does_item_exist(f"dev_btn_{ip_tag}"):
+                        dpg.configure_item(
+                            f"dev_btn_{ip_tag}",
+                            label="Permitir" if blocked else "Bloquear",
+                        )
 
     def run(self) -> None:
         def _on_signal(_sig: int, _frame: object) -> None:
             self._closing = True
+            self._stop_event.set()
             self._cmd_event.set()
             try:
                 dpg.stop_dearpygui()
@@ -722,14 +808,29 @@ class GuiSessionWindow:
 
             last_ui_update = 0.0
             while dpg.is_dearpygui_running() and not self._closing:
-                now = time.time()
-                if now - last_ui_update >= 0.05:
+                frame_start = time.monotonic()
+                minimized = (
+                    dpg.get_viewport_client_height() <= 0
+                    or dpg.get_viewport_client_width() <= 0
+                )
+                if not minimized and (
+                    frame_start - last_ui_update >= _UI_UPDATE_INTERVAL
+                ):
                     self._update_frame()
-                    last_ui_update = now
+                    last_ui_update = frame_start
                 dpg.render_dearpygui_frame()
+                target_dt = (
+                    _MINIMIZED_FRAME_INTERVAL if minimized else _ACTIVE_FRAME_INTERVAL
+                )
+                remaining = target_dt - (time.monotonic() - frame_start)
+                if remaining > 0.001:
+                    time.sleep(remaining)
         finally:
             self._closing = True
+            self._stop_event.set()
             self._cmd_event.set()
+            self._poll_ipc.close()
+            self._cmd_ipc.close()
             try:
                 dpg.destroy_context()
             except Exception:

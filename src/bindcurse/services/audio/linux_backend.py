@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import threading
@@ -25,7 +26,10 @@ class LinuxAudioBackend:
         self.source_module_id: str | None = None
         self.mic_pacat: subprocess.Popen[bytes] | None = None
         self.monitor_pacat: subprocess.Popen[bytes] | None = None
-        self._lock = threading.Lock()
+        self._mic_fd: int | None = None
+        self._monitor_fd: int | None = None
+        self._mic_lock = threading.Lock()
+        self._monitor_lock = threading.Lock()
 
     def is_available(self) -> bool:
         return bool(shutil.which("pactl") and shutil.which("pacat"))
@@ -123,16 +127,16 @@ class LinuxAudioBackend:
     def _set_nonblocking(fd: int) -> None:
         try:
             import fcntl
-            import os
 
             flags = fcntl.fcntl(fd, fcntl.F_GETFL)
             fcntl.fcntl(fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
         except Exception:
             pass
 
-    def start_mic_pacat(self) -> None:
+    def _start_mic_pacat_locked(self) -> None:
         if self.mic_pacat is not None and self.mic_pacat.poll() is None:
             return
+        self._stop_mic_pacat_locked()
         self.mic_pacat = subprocess.Popen(
             [
                 "pacat",
@@ -155,9 +159,16 @@ class LinuxAudioBackend:
             bufsize=0,
         )
         if self.mic_pacat.stdin is not None:
-            self._set_nonblocking(self.mic_pacat.stdin.fileno())
+            fd = self.mic_pacat.stdin.fileno()
+            self._set_nonblocking(fd)
+            self._mic_fd = fd
 
-    def stop_mic_pacat(self) -> None:
+    def start_mic_pacat(self) -> None:
+        with self._mic_lock:
+            self._start_mic_pacat_locked()
+
+    def _stop_mic_pacat_locked(self) -> None:
+        self._mic_fd = None
         if self.mic_pacat is not None:
             try:
                 if self.mic_pacat.stdin:
@@ -168,27 +179,37 @@ class LinuxAudioBackend:
                 pass
             self.mic_pacat = None
 
-    def write_mic(self, mic_bytes: bytes) -> None:
-        with self._lock:
-            if self.mic_pacat is None or self.mic_pacat.poll() is not None:
-                self.start_mic_pacat()
-            if self.mic_pacat is not None and self.mic_pacat.stdin is not None:
-                try:
-                    self.mic_pacat.stdin.write(mic_bytes)
-                except BrokenPipeError:
-                    self.start_mic_pacat()
-                    if self.mic_pacat is not None and self.mic_pacat.stdin is not None:
-                        try:
-                            self.mic_pacat.stdin.write(mic_bytes)
-                        except Exception:
-                            pass
-                except (BlockingIOError, OSError):
-                    if self.mic_pacat.poll() is not None:
-                        self.start_mic_pacat()
+    def stop_mic_pacat(self) -> None:
+        with self._mic_lock:
+            self._stop_mic_pacat_locked()
 
-    def start_monitor_pacat(self) -> None:
+    def write_mic(self, mic_bytes: bytes) -> None:
+        with self._mic_lock:
+            fd = self._mic_fd
+            if fd is None:
+                self._start_mic_pacat_locked()
+                fd = self._mic_fd
+            if fd is None:
+                return
+            try:
+                os.write(fd, mic_bytes)
+            except BlockingIOError:
+                pass
+            except BrokenPipeError:
+                self._start_mic_pacat_locked()
+                if self._mic_fd is not None:
+                    try:
+                        os.write(self._mic_fd, mic_bytes)
+                    except OSError:
+                        pass
+            except OSError:
+                if self.mic_pacat is None or self.mic_pacat.poll() is not None:
+                    self._start_mic_pacat_locked()
+
+    def _start_monitor_pacat_locked(self) -> None:
         if self.monitor_pacat is not None and self.monitor_pacat.poll() is None:
             return
+        self._stop_monitor_pacat_locked()
         if shutil.which("pacat"):
             self.monitor_pacat = subprocess.Popen(
                 [
@@ -209,9 +230,16 @@ class LinuxAudioBackend:
                 bufsize=0,
             )
             if self.monitor_pacat.stdin is not None:
-                self._set_nonblocking(self.monitor_pacat.stdin.fileno())
+                fd = self.monitor_pacat.stdin.fileno()
+                self._set_nonblocking(fd)
+                self._monitor_fd = fd
 
-    def stop_monitor_pacat(self) -> None:
+    def start_monitor_pacat(self) -> None:
+        with self._monitor_lock:
+            self._start_monitor_pacat_locked()
+
+    def _stop_monitor_pacat_locked(self) -> None:
+        self._monitor_fd = None
         if self.monitor_pacat is not None:
             try:
                 if self.monitor_pacat.stdin:
@@ -222,31 +250,36 @@ class LinuxAudioBackend:
                 pass
             self.monitor_pacat = None
 
+    def stop_monitor_pacat(self) -> None:
+        with self._monitor_lock:
+            self._stop_monitor_pacat_locked()
+
     def write_monitor(self, monitor_bytes: bytes) -> None:
-        with self._lock:
-            if self.monitor_pacat is None or self.monitor_pacat.poll() is not None:
-                self.start_monitor_pacat()
-            if self.monitor_pacat is not None and self.monitor_pacat.stdin is not None:
-                try:
-                    self.monitor_pacat.stdin.write(monitor_bytes)
-                except BrokenPipeError:
-                    self.start_monitor_pacat()
-                    if (
-                        self.monitor_pacat is not None
-                        and self.monitor_pacat.stdin is not None
-                    ):
-                        try:
-                            self.monitor_pacat.stdin.write(monitor_bytes)
-                        except Exception:
-                            pass
-                except (BlockingIOError, OSError):
-                    if self.monitor_pacat.poll() is not None:
-                        self.start_monitor_pacat()
+        with self._monitor_lock:
+            fd = self._monitor_fd
+            if fd is None:
+                self._start_monitor_pacat_locked()
+                fd = self._monitor_fd
+            if fd is None:
+                return
+            try:
+                os.write(fd, monitor_bytes)
+            except BlockingIOError:
+                pass
+            except BrokenPipeError:
+                self._start_monitor_pacat_locked()
+                if self._monitor_fd is not None:
+                    try:
+                        os.write(self._monitor_fd, monitor_bytes)
+                    except OSError:
+                        pass
+            except OSError:
+                if self.monitor_pacat is None or self.monitor_pacat.poll() is not None:
+                    self._start_monitor_pacat_locked()
 
     def cleanup(self) -> None:
-        with self._lock:
-            self.stop_mic_pacat()
-            self.stop_monitor_pacat()
+        self.stop_mic_pacat()
+        self.stop_monitor_pacat()
 
         if self.source_module_id is not None:
             subprocess.run(

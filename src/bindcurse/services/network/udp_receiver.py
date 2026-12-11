@@ -24,6 +24,7 @@ from bindcurse.services.network.os_network import (
 )
 
 _SEQ_STRUCT = struct.Struct("<I")
+_RECV_BUF_SIZE = 8192
 
 
 @dataclass(slots=True)
@@ -45,7 +46,8 @@ class DeviceInfo:
     blocked: bool = False
     _window_bytes: int = 0
     _window_packets: int = 0
-    _window_start: float = field(default_factory=time.time)
+    _window_start: float = field(default_factory=time.monotonic)
+    _last_seen_mono: float = field(default_factory=time.monotonic)
 
     @property
     def display_name(self) -> str:
@@ -60,7 +62,7 @@ class DeviceInfo:
     @property
     def is_active(self) -> bool:
         return (
-            time.time() - self.last_seen
+            time.monotonic() - self._last_seen_mono
         ) < 2.5 and self.session_state != "DESCONECTADO"
 
 
@@ -114,9 +116,11 @@ class UDPAudioReceiver:
         self,
         port: int = DEFAULT_UDP_PORT,
         on_audio_chunk: Callable[[bytes, tuple[str, int]], None] | None = None,
+        on_activity_changed: Callable[[], None] | None = None,
     ) -> None:
         self.port = port
         self.on_audio_chunk = on_audio_chunk
+        self.on_activity_changed = on_activity_changed
         self.running = False
         self.compute_levels = True
         self._sock: socket.socket | None = None
@@ -130,10 +134,19 @@ class UDPAudioReceiver:
         self.current_rms = 0.0
         self.current_peak = 0.0
         self.last_packet_time = 0.0
+        self._last_packet_mono = 0.0
         self.last_error: str | None = None
 
         self.host_name = platform.node() or "BindCurse Host"
         self.os_name = f"{platform.system()} {platform.release()}"
+
+    def _notify_activity_changed(self) -> None:
+        cb = self.on_activity_changed
+        if cb is not None:
+            try:
+                cb()
+            except Exception:
+                pass
 
     def start(self) -> None:
         if self.running:
@@ -153,7 +166,6 @@ class UDPAudioReceiver:
             except OSError:
                 pass
             sock.bind(("0.0.0.0", self.port))
-            sock.settimeout(0.25)
             self._sock = sock
         except OSError as exc:
             self.last_error = f"No se pudo abrir UDP :{self.port} ({exc})"
@@ -167,9 +179,17 @@ class UDPAudioReceiver:
 
     def stop(self) -> None:
         self.running = False
-        if self._sock is not None:
+        sock = self._sock
+        if sock is not None:
+            # Send a 1-byte loopback datagram so blocking recvfrom_into wakes immediately
+            # on both Linux and Windows before closing the socket.
             try:
-                self._sock.close()
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as wake:
+                    wake.sendto(b"\x00", ("127.0.0.1", self.port))
+            except OSError:
+                pass
+            try:
+                sock.close()
             except OSError:
                 pass
             self._sock = None
@@ -177,19 +197,33 @@ class UDPAudioReceiver:
             self._thread.join(timeout=1.0)
         self._thread = None
 
+    def get_active_device_count(self) -> int:
+        """O(N) active device counter without cloning or sorting DeviceInfo objects."""
+        now_mono = time.monotonic()
+        with self._lock:
+            count = 0
+            for dev in self._devices.values():
+                if (
+                    not dev.blocked
+                    and dev.session_state != "DESCONECTADO"
+                    and (now_mono - dev._last_seen_mono) < 2.5
+                ):
+                    count += 1
+            return count
+
     def get_devices_snapshot(self) -> list[DeviceInfo]:
-        now = time.time()
+        now_mono = time.monotonic()
         with self._lock:
             snapshot: list[DeviceInfo] = []
             for dev in self._devices.values():
-                elapsed = now - dev._window_start
+                elapsed = now_mono - dev._window_start
                 if elapsed >= 1.0:
                     dev.kbps = (dev._window_bytes * 8.0) / (elapsed * 1000.0)
                     dev.pps = dev._window_packets / elapsed
                     dev._window_bytes = 0
                     dev._window_packets = 0
-                    dev._window_start = now
-                if now - dev.last_seen > 0.25:
+                    dev._window_start = now_mono
+                if now_mono - dev._last_seen_mono > 0.25:
                     dev.rms_level *= 0.6
                     dev.peak_level *= 0.6
                 snapshot.append(
@@ -209,14 +243,17 @@ class UDPAudioReceiver:
                         rms_level=dev.rms_level,
                         peak_level=dev.peak_level,
                         blocked=dev.blocked,
+                        _last_seen_mono=dev._last_seen_mono,
                     )
                 )
-            if now - self.last_packet_time > 0.15:
+            if now_mono - self._last_packet_mono > 0.15:
                 self.current_rms *= 0.7
                 self.current_peak *= 0.7
             return sorted(snapshot, key=lambda d: d.last_seen, reverse=True)
 
     def toggle_block_ip(self, ip: str) -> bool:
+        changed = False
+        result = False
         with self._lock:
             dev = self._devices.get(ip)
             if dev is not None:
@@ -225,26 +262,37 @@ class UDPAudioReceiver:
                     self._blocked_ips.add(ip)
                 else:
                     self._blocked_ips.discard(ip)
-                return dev.blocked
-        return False
+                result = dev.blocked
+                changed = True
+        if changed:
+            self._notify_activity_changed()
+        return result
 
     def clear_inactive_devices(self) -> int:
-        now = time.time()
+        now_mono = time.monotonic()
         removed = 0
         with self._lock:
             to_delete = [
                 ip
                 for ip, d in self._devices.items()
-                if (now - d.last_seen) >= 2.0 or d.session_state == "DESCONECTADO"
+                if (now_mono - d._last_seen_mono) >= 2.0
+                or d.session_state == "DESCONECTADO"
             ]
             for ip in to_delete:
                 del self._devices[ip]
                 self._blocked_ips.discard(ip)
                 removed += 1
+        if removed:
+            self._notify_activity_changed()
         return removed
 
     def _handle_protocol_command(
-        self, data: bytes, addr: tuple[str, int], now: float, sock: socket.socket
+        self,
+        data: bytes,
+        addr: tuple[str, int],
+        now: float,
+        now_mono: float,
+        sock: socket.socket,
     ) -> None:
         """Processes BINDCURSE_ control commands and sends corresponding handshakes."""
         try:
@@ -271,6 +319,8 @@ class UDPAudioReceiver:
                             session_state="ENLAZADO",
                             first_seen=now,
                             last_seen=now,
+                            _window_start=now_mono,
+                            _last_seen_mono=now_mono,
                         )
                         self._devices[ip] = dev
                     else:
@@ -278,10 +328,12 @@ class UDPAudioReceiver:
                         dev.client_name = client_name
                         dev.session_state = "ENLAZADO"
                         dev.last_seen = now
+                        dev._last_seen_mono = now_mono
                         dev.expected_seq = 0
 
                 resp = f"BINDCURSE_ACK|{self.host_name}|{self.os_name}"
                 sock.sendto(resp.encode("utf-8"), addr)
+                self._notify_activity_changed()
 
             # 3. Latency Ping: BINDCURSE_PING|<seq>
             elif cmd == "BINDCURSE_PING":
@@ -292,14 +344,20 @@ class UDPAudioReceiver:
                     dev = self._devices.get(ip)
                     if dev is not None:
                         dev.last_seen = now
+                        dev._last_seen_mono = now_mono
 
             # 4. Disconnect: BINDCURSE_BYE
             elif cmd == "BINDCURSE_BYE":
+                changed = False
                 with self._lock:
                     dev = self._devices.get(ip)
                     if dev is not None:
                         dev.session_state = "DESCONECTADO"
                         dev.last_seen = now
+                        dev._last_seen_mono = now_mono
+                        changed = True
+                if changed:
+                    self._notify_activity_changed()
 
         except Exception:
             pass
@@ -309,64 +367,85 @@ class UDPAudioReceiver:
         if sock is None:
             return
 
+        buf = bytearray(_RECV_BUF_SIZE)
+        view = memoryview(buf)
+        prefix_len = len(PROTOCOL_PREFIX)
+
         while self.running:
             try:
-                data, addr = sock.recvfrom(65535)
-            except socket.timeout:
-                continue
+                nbytes, addr = sock.recvfrom_into(buf)
             except OSError:
                 if self.running:
                     time.sleep(0.05)
                 break
 
-            if not data:
+            if not self.running or nbytes <= 0:
                 continue
 
             now = time.time()
+            now_mono = time.monotonic()
             ip, port = addr[0], addr[1]
 
             # 1. Handle Protocol Control Packets (Handshakes, Discovery, Ping)
-            if data.startswith(PROTOCOL_PREFIX):
-                self._handle_protocol_command(data, addr, now, sock)
+            if nbytes >= prefix_len and buf[:prefix_len] == PROTOCOL_PREFIX:
+                self._handle_protocol_command(
+                    bytes(view[:nbytes]), addr, now, now_mono, sock
+                )
                 continue
 
-            # 2. Extract PCM Audio payload (BCPM Header vs Raw Stream)
-            if data.startswith(AUDIO_MAGIC) and len(data) >= AUDIO_HEADER_SIZE:
-                seq = _SEQ_STRUCT.unpack_from(data, 4)[0]
-                raw_pcm = data[AUDIO_HEADER_SIZE:]
+            # 2. Extract PCM Audio payload (BCPM Header vs Raw Stream) without copying
+            if nbytes >= AUDIO_HEADER_SIZE and buf[:4] == AUDIO_MAGIC:
+                seq = _SEQ_STRUCT.unpack_from(buf, 4)[0]
+                pcm_start = AUDIO_HEADER_SIZE
                 has_seq = True
             else:
                 seq = 0
-                raw_pcm = data
+                pcm_start = 0
                 has_seq = False
 
             # Ensure 16-bit alignment (2 bytes per sample)
-            valid_len = len(raw_pcm) & ~1
+            valid_len = (nbytes - pcm_start) & ~1
             if valid_len <= 0:
                 continue
-            if valid_len != len(raw_pcm):
-                raw_pcm = raw_pcm[:valid_len]
+
+            pcm_view = view[pcm_start : pcm_start + valid_len]
 
             # Audio levels calculation in C (audioop) if GUI is active and IP is not blocked
             rms = 0.0
             peak = 0.0
             if self.compute_levels and ip not in self._blocked_ips:
-                pcm_native = (
-                    raw_pcm
+                pcm_native: bytes | memoryview = (
+                    pcm_view
                     if sys.byteorder == "little"
-                    else audioop.byteswap(raw_pcm, 2)
+                    else audioop.byteswap(pcm_view, 2)
                 )
                 peak = audioop.max(pcm_native, 2) / 32768.0
                 rms = audioop.rms(pcm_native, 2) / 32768.0
 
+            became_active = False
             with self._lock:
                 dev = self._devices.get(ip)
                 if dev is None:
-                    dev = DeviceInfo(ip=ip, port=port, first_seen=now, last_seen=now)
+                    dev = DeviceInfo(
+                        ip=ip,
+                        port=port,
+                        first_seen=now,
+                        last_seen=now,
+                        _window_start=now_mono,
+                        _last_seen_mono=now_mono,
+                    )
                     self._devices[ip] = dev
+                    became_active = True
                 else:
+                    was_active = (
+                        dev.session_state == "TRANSMITIENDO"
+                        and (now_mono - dev._last_seen_mono) < 2.5
+                    )
                     dev.port = port
                     dev.last_seen = now
+                    dev._last_seen_mono = now_mono
+                    if not was_active:
+                        became_active = True
 
                 if dev.blocked:
                     continue
@@ -391,20 +470,24 @@ class UDPAudioReceiver:
                     self.current_rms = min(1.0, rms)
                     self.current_peak = min(1.0, peak)
 
-                elapsed = now - dev._window_start
+                elapsed = now_mono - dev._window_start
                 if elapsed >= 0.5:
                     dev.kbps = (dev._window_bytes * 8.0) / (elapsed * 1000.0)
                     dev.pps = dev._window_packets / elapsed
                     dev._window_bytes = 0
                     dev._window_packets = 0
-                    dev._window_start = now
+                    dev._window_start = now_mono
 
                 self.total_packets += 1
                 self.total_bytes += valid_len
                 self.last_packet_time = now
+                self._last_packet_mono = now_mono
+
+            if became_active:
+                self._notify_activity_changed()
 
             if self.on_audio_chunk is not None:
                 try:
-                    self.on_audio_chunk(raw_pcm, (ip, port))
+                    self.on_audio_chunk(bytes(pcm_view), (ip, port))
                 except Exception:
                     pass

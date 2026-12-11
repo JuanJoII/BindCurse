@@ -66,7 +66,7 @@ class VirtualMicEngine:
 
         self._lock = threading.Lock()
         self._silence_buf: bytes = b"\x00" * (CHUNK_SAMPLES * channels * 2)
-        self._audio_queue: queue.Queue[bytes] = queue.Queue(maxsize=20)
+        self._audio_queue: queue.Queue[bytes | None] = queue.Queue(maxsize=20)
         self._worker_running = True
         self._worker_thread = threading.Thread(
             target=self._audio_worker, name="VirtualMicEngineWorker", daemon=True
@@ -131,10 +131,9 @@ class VirtualMicEngine:
 
     def _audio_worker(self) -> None:
         while self._worker_running:
-            try:
-                raw_bytes = self._audio_queue.get(timeout=0.1)
-            except queue.Empty:
-                continue
+            raw_bytes = self._audio_queue.get()
+            if raw_bytes is None or not self._worker_running:
+                break
 
             mic_muted = self.mic_muted
             mic_gain = self.mic_gain
@@ -165,20 +164,18 @@ class VirtualMicEngine:
                 else:
                     monitor_bytes = raw_bytes
 
-            with self._lock:
-                # Inject into Virtual Microphone
-                if self.virtual_mic_ready:
-                    if self._linux_backend:
-                        self._linux_backend.write_mic(mic_bytes)
-                    elif self._windows_backend:
-                        self._windows_backend.write_mic(mic_bytes)
+            # Write outside engine._lock (each backend protects its own stream locks)
+            if self.virtual_mic_ready:
+                if self._linux_backend:
+                    self._linux_backend.write_mic(mic_bytes)
+                elif self._windows_backend:
+                    self._windows_backend.write_mic(mic_bytes)
 
-                # Inject into System Audio Output Monitor if enabled
-                if monitor_enabled and monitor_bytes is not None:
-                    if self._linux_backend:
-                        self._linux_backend.write_monitor(monitor_bytes)
-                    elif self._windows_backend:
-                        self._windows_backend.write_monitor(monitor_bytes)
+            if monitor_enabled and monitor_bytes is not None:
+                if self._linux_backend:
+                    self._linux_backend.write_monitor(monitor_bytes)
+                elif self._windows_backend:
+                    self._windows_backend.write_monitor(monitor_bytes)
 
     def send_test_tone_udp(self, port: int = 5005, duration_sec: float = 1.5) -> None:
         """
@@ -233,6 +230,23 @@ class VirtualMicEngine:
         self.virtual_mic_ready = False
 
     def shutdown(self) -> None:
-        self._worker_running = False
+        if self._worker_running:
+            self._worker_running = False
+            try:
+                self._audio_queue.put_nowait(None)
+            except queue.Full:
+                try:
+                    self._audio_queue.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    self._audio_queue.put_nowait(None)
+                except queue.Full:
+                    pass
+            if (
+                self._worker_thread.is_alive()
+                and self._worker_thread is not threading.current_thread()
+            ):
+                self._worker_thread.join(timeout=1.0)
         with self._lock:
             self._cleanup_virtual_mic_locked()

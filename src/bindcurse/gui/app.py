@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import gc
 import json
+import selectors
 import socket
 import subprocess
 import threading
@@ -44,6 +45,7 @@ class VirtualMicApp:
         self.receiver = UDPAudioReceiver(
             port=self.udp_port,
             on_audio_chunk=self.audio.process_audio_chunk,
+            on_activity_changed=self._notify_tray,
         )
         self.local_ips: list[tuple[str, str]] = get_local_ips()
         known_ips = [ip for _, ip in self.local_ips]
@@ -61,7 +63,10 @@ class VirtualMicApp:
         self._gui_close_event = threading.Event()
         self._gui_proc: subprocess.Popen[bytes] | None = None
         self._ipc_sock: socket.socket | None = None
+        self._ipc_wake_r: socket.socket | None = None
+        self._ipc_wake_w: socket.socket | None = None
         self._ipc_thread: threading.Thread | None = None
+        self._ipc_stopping: bool = False
 
         # System tray icon (Waybar/Quickshell via StatusNotifierItem, Windows notification area)
         self.tray: TrayIcon = create_tray(
@@ -74,16 +79,17 @@ class VirtualMicApp:
             )
         )
 
+    def _notify_tray(self) -> None:
+        tray = getattr(self, "tray", None)
+        if tray is not None:
+            tray.notify_change()
+
     def get_tray_state(self) -> TrayState:
-        active = 0
-        for dev in self.receiver.get_devices_snapshot():
-            if dev.is_active and not dev.blocked:
-                active += 1
         return TrayState(
             mic_ready=self.audio.virtual_mic_ready,
             muted=self.audio.mic_muted,
             monitor=self.audio.monitor_enabled,
-            active_devices=active,
+            active_devices=self.receiver.get_active_device_count(),
             ip=self.selected_ip,
             port=self.udp_port,
         )
@@ -95,6 +101,7 @@ class VirtualMicApp:
         self.receiver.start()
         self._start_ipc_server()
         self.tray.start()
+        self.tray.notify_change()
 
     def stop_services(self) -> None:
         self._quit_requested = True
@@ -104,12 +111,7 @@ class VirtualMicApp:
         self._terminate_gui_process()
         self.settings.flush()
         self.tray.stop()
-        if self._ipc_sock is not None:
-            try:
-                self._ipc_sock.close()
-            except OSError:
-                pass
-            self._ipc_sock = None
+        self._stop_ipc_server()
         self.receiver.stop()
         self.audio.shutdown()
 
@@ -126,44 +128,163 @@ class VirtualMicApp:
             srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             srv.bind(("127.0.0.1", self.control_port))
             srv.listen(64)
-            srv.settimeout(0.5)
+            srv.setblocking(False)
+            wake_r, wake_w = socket.socketpair()
+            wake_r.setblocking(False)
+            wake_w.setblocking(False)
             self._ipc_sock = srv
+            self._ipc_wake_r = wake_r
+            self._ipc_wake_w = wake_w
+            self._ipc_stopping = False
             self._ipc_thread = threading.Thread(
                 target=self._ipc_loop, name="VirtualMicIPC", daemon=True
             )
             self._ipc_thread.start()
         except OSError:
-            pass
+            self._stop_ipc_server()
+
+    def _stop_ipc_server(self) -> None:
+        self._ipc_stopping = True
+        wake_w = self._ipc_wake_w
+        if wake_w is not None:
+            try:
+                wake_w.send(b"\x01")
+            except OSError:
+                pass
+        ipc_thread = self._ipc_thread
+        if (
+            ipc_thread is not None
+            and ipc_thread.is_alive()
+            and ipc_thread is not threading.current_thread()
+        ):
+            ipc_thread.join(timeout=1.0)
+        self._ipc_thread = None
+        for attr in ("_ipc_sock", "_ipc_wake_r", "_ipc_wake_w"):
+            s = getattr(self, attr, None)
+            setattr(self, attr, None)
+            if s is not None:
+                try:
+                    s.close()
+                except OSError:
+                    pass
 
     def _ipc_loop(self) -> None:
         srv = self._ipc_sock
-        if srv is None:
+        wake_r = self._ipc_wake_r
+        if srv is None or wake_r is None:
             return
-        while not self._quit_requested:
+
+        sel = selectors.DefaultSelector()
+        sel.register(srv, selectors.EVENT_READ, data="accept")
+        sel.register(wake_r, selectors.EVENT_READ, data="wake")
+        clients: dict[socket.socket, bytearray] = {}
+
+        def _close_client(sock: socket.socket) -> None:
+            clients.pop(sock, None)
             try:
-                conn, _ = srv.accept()
-            except socket.timeout:
-                continue
+                sel.unregister(sock)
+            except Exception:
+                pass
+            try:
+                sock.close()
             except OSError:
-                break
+                pass
 
-            threading.Thread(
-                target=self._serve_ipc_connection,
-                args=(conn,),
-                daemon=True,
-            ).start()
-
-    def _serve_ipc_connection(self, conn: socket.socket) -> None:
-        with conn:
+        def _dispatch_line(sock: socket.socket, raw_line: bytes) -> bool:
+            raw_cmd = raw_line.decode("utf-8", errors="replace").strip()
+            resp = self._handle_ipc_command(raw_cmd)
+            payload = (json.dumps(resp) + "\n").encode("utf-8")
             try:
+                sock.settimeout(0.5)
+                sock.sendall(payload)
+                sock.setblocking(False)
+                return True
+            except OSError:
+                return False
+
+        try:
+            while not self._quit_requested and not self._ipc_stopping:
                 try:
-                    conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    events = sel.select()
                 except OSError:
-                    pass
-                conn.settimeout(1.0)
-                raw_cmd = conn.recv(1024).decode("utf-8", errors="replace").strip()
-                resp = self._handle_ipc_command(raw_cmd)
-                conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+                    break
+
+                for key, _ in events:
+                    tag = key.data
+                    if tag == "wake":
+                        try:
+                            wake_r.recv(64)
+                        except OSError:
+                            pass
+                        if self._quit_requested or self._ipc_stopping:
+                            break
+                        continue
+
+                    if tag == "accept":
+                        while True:
+                            try:
+                                conn, _ = srv.accept()
+                            except BlockingIOError:
+                                break
+                            except OSError:
+                                break
+                            try:
+                                conn.setsockopt(
+                                    socket.IPPROTO_TCP, socket.TCP_NODELAY, 1
+                                )
+                            except OSError:
+                                pass
+                            conn.setblocking(False)
+                            clients[conn] = bytearray()
+                            sel.register(conn, selectors.EVENT_READ, data="client")
+                        continue
+
+                    conn = key.fileobj
+                    assert isinstance(conn, socket.socket)
+                    buf = clients.get(conn)
+                    if buf is None:
+                        _close_client(conn)
+                        continue
+
+                    try:
+                        chunk = conn.recv(4096)
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        _close_client(conn)
+                        continue
+
+                    if not chunk:
+                        if buf:
+                            _dispatch_line(conn, bytes(buf))
+                        _close_client(conn)
+                        continue
+
+                    buf.extend(chunk)
+                    if len(buf) > 65536:
+                        _close_client(conn)
+                        continue
+
+                    alive = True
+                    while True:
+                        nl = buf.find(b"\n")
+                        if nl == -1:
+                            break
+                        line = bytes(buf[:nl])
+                        del buf[: nl + 1]
+                        if not _dispatch_line(conn, line):
+                            _close_client(conn)
+                            alive = False
+                            break
+                        if self._quit_requested:
+                            break
+                    if not alive:
+                        continue
+        finally:
+            for sock in list(clients):
+                _close_client(sock)
+            try:
+                sel.close()
             except Exception:
                 pass
 
@@ -247,6 +368,7 @@ class VirtualMicApp:
                 self.selected_ip = arg
                 self.settings.preferred_ip = arg
                 self.settings.save()
+                self._notify_tray()
             return {"ok": True, "ip": self.selected_ip}
         if cmd == "REFRESH_IPS":
             self._refresh_ips_callback()
@@ -305,6 +427,7 @@ class VirtualMicApp:
     def _refresh_ips_callback(self) -> None:
         self.local_ips = get_local_ips()
         self.selected_ip = self.local_ips[0][1] if self.local_ips else "127.0.0.1"
+        self._notify_tray()
 
     def _on_ip_combo_selected(self, _sender: int, app_data: str) -> None:
         if app_data:
@@ -312,16 +435,19 @@ class VirtualMicApp:
             self.selected_ip = ip
             self.settings.preferred_ip = ip
             self.settings.save()
+            self._notify_tray()
 
     def _on_monitor_toggled(self, _sender: int, app_data: bool) -> None:
         self.audio.set_monitor_enabled(bool(app_data))
         self.settings.monitor_enabled = self.audio.monitor_enabled
         self.settings.save()
+        self._notify_tray()
 
     def _on_mute_toggled(self, _sender: int, app_data: bool) -> None:
         self.audio.mic_muted = bool(app_data)
         self.settings.mic_muted = self.audio.mic_muted
         self.settings.save()
+        self._notify_tray()
 
     def _on_bg_toggled(self, _sender: int, app_data: bool) -> None:
         self.keep_in_background = bool(app_data)
@@ -340,6 +466,7 @@ class VirtualMicApp:
 
     def _on_recreate_mic(self) -> None:
         self.audio.setup_virtual_mic()
+        self._notify_tray()
 
     def _on_test_tone(self) -> None:
         self.audio.send_test_tone_udp(port=self.udp_port, duration_sec=1.5)
@@ -380,11 +507,25 @@ class VirtualMicApp:
             proc = self.orchestrator.spawn_gui_process(self.control_port)
             self._gui_proc = proc
 
+            def _wait_gui_exit(child: subprocess.Popen[bytes]) -> None:
+                try:
+                    child.wait()
+                finally:
+                    self._gui_close_event.set()
+
+            threading.Thread(
+                target=_wait_gui_exit,
+                args=(proc,),
+                name="GuiExitWaiter",
+                daemon=True,
+            ).start()
+
             while proc.poll() is None:
                 if self._quit_requested or self._hide_requested:
                     self._terminate_gui_process(graceful_timeout=1.2)
                     break
-                self._gui_close_event.wait(timeout=0.05)
+                self._gui_close_event.wait()
+                self._gui_close_event.clear()
         finally:
             exit_code = proc.poll() if proc is not None else None
             if (

@@ -2,10 +2,11 @@ from __future__ import annotations
 
 from typing import Any
 
-from bindcurse.services.network.ipc import send_ipc_command
+from bindcurse.services.network.ipc import IPCClient, send_ipc_command
 
 __all__ = [
     "DeviceInfo",
+    "IPCClient",
     "UDPAudioReceiver",
     "get_local_ips",
     "send_ipc_command",
