@@ -20,7 +20,7 @@ use gpui_kit::component::{IndexPath, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use bg_field::{FieldShape, ReactiveFieldRenderer};
+use bg_field::{FIELD_HEIGHT, FIELD_WIDTH, FieldShape, ReactiveFieldRenderer};
 use ipc::{DaemonStatus, DeviceInfo, IpcBridge, format_bytes};
 
 const WINDOW_TITLE: &str = "Bind Curse";
@@ -109,11 +109,31 @@ impl ReactiveBgView {
 }
 
 impl Render for ReactiveBgView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        // Overscan by >1 full source texel on all 4 sides and clip to the
+        // viewport so GPUI's padding=0 DirectX sprite atlas never bleeds
+        // neighboring tiles into the visible window borders.
+        let vp = window.viewport_size();
+        let ox = (f32::from(vp.width) / (FIELD_WIDTH as f32 - 2.0)).ceil().max(12.0) + 2.0;
+        let oy = (f32::from(vp.height) / (FIELD_HEIGHT as f32 - 2.0)).ceil().max(12.0) + 2.0;
+
         div()
             .absolute()
             .inset_0()
-            .child(img(self.image.clone()).size_full().object_fit(ObjectFit::Fill))
+            .overflow_hidden()
+            .child(
+                div()
+                    .absolute()
+                    .left(px(-ox))
+                    .right(px(-ox))
+                    .top(px(-oy))
+                    .bottom(px(-oy))
+                    .child(
+                        img(self.image.clone())
+                            .size_full()
+                            .object_fit(ObjectFit::Fill),
+                    ),
+            )
     }
 }
 

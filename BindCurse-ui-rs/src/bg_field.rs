@@ -470,6 +470,19 @@ impl ReactiveFieldRenderer {
         blur_rgb_separable(&mut field_rgb, &mut blur_tmp, w, h, 3);
         blur_rgb_separable(&mut field_rgb, &mut blur_tmp, w, h, 1);
 
+        // Clamp-extrude the outer 1-texel apron so GPU bilinear sampling near
+        // the viewport edges (combined with overscan clipping) never blends
+        // against neighboring DirectX sprite atlas tiles.
+        for y in 1..(h - 1) {
+            let row = y * w;
+            field_rgb[row] = field_rgb[row + 1];
+            field_rgb[row + w - 1] = field_rgb[row + w - 2];
+        }
+        for x in 0..w {
+            field_rgb[x] = field_rgb[w + x];
+            field_rgb[(h - 1) * w + x] = field_rgb[(h - 2) * w + x];
+        }
+
         for py in 0..h {
             let row = py * w;
             let row_offset = row * 4;
