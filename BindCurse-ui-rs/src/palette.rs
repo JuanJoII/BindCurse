@@ -9,10 +9,20 @@
 use std::borrow::Cow;
 
 use gpui_kit::component::theme::{Colorize as _, Theme};
-use gpui_kit::{App, Hsla, rgb};
+use gpui_kit::{App, Hsla, Pixels, px, rgb};
 
 pub const FONT_DISPLAY: &str = "Squada One";
 pub const FONT_BODY: &str = "Victor Mono";
+
+/// Strict typographic hierarchy calibrated for `Squada One` (condensed display)
+/// paired with `Victor Mono` (tall monospace) so titles and subtitles are
+/// always visibly larger than body text and metadata.
+pub const SIZE_APP_TITLE: Pixels = px(30.0);
+pub const SIZE_HERO: Pixels = px(26.0);
+pub const SIZE_SECTION_TITLE: Pixels = px(20.0);
+pub const SIZE_SUBTITLE: Pixels = px(15.5);
+pub const SIZE_BODY: Pixels = px(12.5);
+pub const SIZE_CAPTION: Pixels = px(11.0);
 
 const SQUADA_ONE_TTF: &[u8] = include_bytes!("../../Assets/Fonts/SquadaOne-Regular.ttf");
 const VICTOR_MONO_TTF: &[u8] = include_bytes!("../../Assets/Fonts/VictorMono-Regular.ttf");
@@ -83,6 +93,7 @@ pub fn apply_bindcurse_theme(cx: &mut App) {
     Theme::update(cx, |theme| {
         theme.font_family = FONT_BODY.into();
         theme.mono_font_family = FONT_BODY.into();
+        theme.font_size = SIZE_BODY;
 
         let c = &mut theme.colors;
 

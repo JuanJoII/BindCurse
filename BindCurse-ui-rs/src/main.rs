@@ -62,11 +62,30 @@ fn now_unix_secs() -> f64 {
 }
 
 fn section_title(label: &'static str, cx: &App) -> impl IntoElement {
-    div()
-        .font_family(palette::FONT_DISPLAY)
-        .text_base()
-        .text_color(cx.theme().muted_foreground)
-        .child(label)
+    h_flex()
+        .items_center()
+        .gap_2()
+        .child(
+            div()
+                .w(px(4.0))
+                .h(px(18.0))
+                .rounded(px(2.0))
+                .bg(cx.theme().warning),
+        )
+        .child(
+            div()
+                .font_family(palette::FONT_DISPLAY)
+                .text_size(palette::SIZE_SECTION_TITLE)
+                .line_height(px(22.0))
+                .text_color(cx.theme().primary)
+                .child(label),
+        )
+}
+
+fn card_surface(cx: &App) -> StyleRefinement {
+    let mut style = StyleRefinement::default();
+    style.background = Some(cx.theme().group_box.opacity(0.76).into());
+    style
 }
 
 struct ReactiveBgView {
@@ -356,17 +375,64 @@ impl BindCurseView {
         cx.notify();
     }
 
+    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .px_1()
+            .pb_1()
+            .child(
+                h_flex()
+                    .items_baseline()
+                    .gap_3()
+                    .child(
+                        div()
+                            .font_family(palette::FONT_DISPLAY)
+                            .text_size(palette::SIZE_APP_TITLE)
+                            .line_height(px(32.0))
+                            .text_color(cx.theme().primary)
+                            .child("BIND CURSE"),
+                    )
+                    .child(
+                        div()
+                            .text_size(palette::SIZE_CAPTION)
+                            .text_color(cx.theme().muted_foreground)
+                            .child("MICRÓFONO VIRTUAL UDP"),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("btn-hide-bg")
+                            .small()
+                            .label("Minimizar a 2do Plano")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.bridge.send_sync_and_stop("HIDE_BG");
+                                cx.quit();
+                            })),
+                    )
+                    .child(
+                        Button::new("btn-quit")
+                            .small()
+                            .danger()
+                            .label("Apagar y Salir")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.bridge.send_sync_and_stop("STOP");
+                                cx.quit();
+                            })),
+                    ),
+            )
+    }
+
     fn render_connection_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let banner = format!(
-            "IP: {}    |    Puerto UDP: {}",
-            self.status.ip, self.status.udp_port
-        );
         let copy_notice = self.copy_notice.clone();
 
         GroupBox::new()
             .id("connection-group")
             .outline()
-            .bg(cx.theme().group_box.opacity(0.72))
+            .content_style(card_surface(cx))
             .title(section_title(
                 "CONEXIÓN PARA DISPOSITIVO MÓVIL (TRANSMISOR UDP)",
                 cx,
@@ -376,43 +442,58 @@ impl BindCurseView {
                     .gap_2()
                     .child(
                         h_flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
+                            .items_baseline()
+                            .gap_4()
+                            .child(
+                                h_flex()
+                                    .items_baseline()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .font_family(palette::FONT_DISPLAY)
+                                            .text_size(palette::SIZE_SUBTITLE)
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("IP"),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(palette::FONT_DISPLAY)
+                                            .text_size(palette::SIZE_HERO)
+                                            .line_height(px(28.0))
+                                            .text_color(cx.theme().warning)
+                                            .child(self.status.ip.clone()),
+                                    ),
+                            )
                             .child(
                                 div()
-                                    .font_family(palette::FONT_DISPLAY)
-                                    .text_2xl()
-                                    .text_color(cx.theme().warning)
-                                    .child(banner),
+                                    .text_size(palette::SIZE_SUBTITLE)
+                                    .text_color(cx.theme().border)
+                                    .child("|"),
                             )
                             .child(
                                 h_flex()
+                                    .items_baseline()
                                     .gap_2()
                                     .child(
-                                        Button::new("btn-hide-bg")
-                                            .small()
-                                            .label("Minimizar a 2do Plano")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.bridge.send_sync_and_stop("HIDE_BG");
-                                                cx.quit();
-                                            })),
+                                        div()
+                                            .font_family(palette::FONT_DISPLAY)
+                                            .text_size(palette::SIZE_SUBTITLE)
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("PUERTO UDP"),
                                     )
                                     .child(
-                                        Button::new("btn-quit")
-                                            .small()
-                                            .danger()
-                                            .label("Apagar y Salir")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.bridge.send_sync_and_stop("STOP");
-                                                cx.quit();
-                                            })),
+                                        div()
+                                            .font_family(palette::FONT_DISPLAY)
+                                            .text_size(palette::SIZE_HERO)
+                                            .line_height(px(28.0))
+                                            .text_color(cx.theme().warning)
+                                            .child(self.status.udp_port.to_string()),
                                     ),
                             ),
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .text_size(palette::SIZE_CAPTION)
                             .text_color(cx.theme().muted_foreground)
                             .child("Formato requerido: PCM 16-bit (s16le)  •  48000 Hz  •  Mono (1 canal)  •  Socket UDP"),
                     )
@@ -420,7 +501,13 @@ impl BindCurseView {
                         h_flex()
                             .items_center()
                             .gap_2()
-                            .child(div().text_sm().child("Interfaz de red:"))
+                            .child(
+                                div()
+                                    .font_family(palette::FONT_DISPLAY)
+                                    .text_size(palette::SIZE_SUBTITLE)
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("Interfaz de red:"),
+                            )
                             .child(
                                 div().w(px(260.0)).child(
                                     Select::new(&self.ip_select)
@@ -457,8 +544,8 @@ impl BindCurseView {
                             .when_some(copy_notice, |el, msg| {
                                 el.child(
                                     div()
-                                        .text_xs()
-                                        .text_color(cx.theme().success)
+                                        .text_size(palette::SIZE_CAPTION)
+                                        .text_color(cx.theme().warning)
                                         .child(msg),
                                 )
                             }),
@@ -491,7 +578,7 @@ impl BindCurseView {
         GroupBox::new()
             .id("audio-group")
             .outline()
-            .bg(cx.theme().group_box.opacity(0.72))
+            .content_style(card_surface(cx))
             .title(section_title(
                 "MICRÓFONO VIRTUAL Y MONITOREO DE AUDIO",
                 cx,
@@ -508,12 +595,18 @@ impl BindCurseView {
                                 h_flex()
                                     .items_center()
                                     .gap_2()
-                                    .child(div().text_sm().child("Estado del Micrófono:"))
+                                    .child(
+                                        div()
+                                            .font_family(palette::FONT_DISPLAY)
+                                            .text_size(palette::SIZE_SUBTITLE)
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("Estado del Micrófono:"),
+                                    )
                                     .child(mic_tag),
                             )
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(palette::SIZE_CAPTION)
                                     .text_color(cx.theme().muted_foreground)
                                     .child(format!("Backend: {}", self.status.backend_name)),
                             ),
@@ -580,10 +673,23 @@ impl BindCurseView {
                                     .gap_2()
                                     .flex_1()
                                     .child(
-                                        div()
-                                            .text_sm()
-                                            .w(px(130.0))
-                                            .child(format!("Ganancia Mic: {}%", mic_gain_pct)),
+                                        h_flex()
+                                            .items_baseline()
+                                            .gap_1()
+                                            .w(px(140.0))
+                                            .child(
+                                                div()
+                                                    .font_family(palette::FONT_DISPLAY)
+                                                    .text_size(palette::SIZE_SUBTITLE)
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child("Ganancia Mic:"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(palette::SIZE_BODY)
+                                                    .text_color(cx.theme().warning)
+                                                    .child(format!("{}%", mic_gain_pct)),
+                                            ),
                                     )
                                     .child(
                                         div()
@@ -597,10 +703,23 @@ impl BindCurseView {
                                     .gap_2()
                                     .flex_1()
                                     .child(
-                                        div()
-                                            .text_sm()
-                                            .w(px(145.0))
-                                            .child(format!("Vol. Monitor: {}%", monitor_vol_pct)),
+                                        h_flex()
+                                            .items_baseline()
+                                            .gap_1()
+                                            .w(px(150.0))
+                                            .child(
+                                                div()
+                                                    .font_family(palette::FONT_DISPLAY)
+                                                    .text_size(palette::SIZE_SUBTITLE)
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child("Vol. Monitor:"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(palette::SIZE_BODY)
+                                                    .text_color(cx.theme().warning)
+                                                    .child(format!("{}%", monitor_vol_pct)),
+                                            ),
                                     )
                                     .child(
                                         div()
@@ -613,7 +732,13 @@ impl BindCurseView {
                         h_flex()
                             .items_center()
                             .gap_2()
-                            .child(div().text_sm().child("Nivel de Entrada:"))
+                            .child(
+                                div()
+                                    .font_family(palette::FONT_DISPLAY)
+                                    .text_size(palette::SIZE_SUBTITLE)
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("Nivel de Entrada:"),
+                            )
                             .child(
                                 div().flex_1().child(
                                     Progress::new("vu-progress").value(vu_pct),
@@ -621,9 +746,9 @@ impl BindCurseView {
                             )
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(palette::SIZE_CAPTION)
                                     .w(px(110.0))
-                                    .text_color(cx.theme().muted_foreground)
+                                    .text_color(cx.theme().primary)
                                     .child(vu_label),
                             )
                             .child(
@@ -693,7 +818,7 @@ impl BindCurseView {
             .px_2()
             .border_b_1()
             .border_color(cx.theme().border)
-            .text_xs()
+            .text_size(palette::SIZE_CAPTION)
             .child(div().w(px(160.0)).truncate().child(display_name))
             .child(div().w(px(110.0)).child(status_tag))
             .child(
@@ -738,7 +863,7 @@ impl BindCurseView {
                 div()
                     .py_4()
                     .px_2()
-                    .text_sm()
+                    .text_size(palette::SIZE_CAPTION)
                     .text_color(cx.theme().muted_foreground)
                     .child(format!(
                         "Esperando paquetes UDP en puerto {}...",
@@ -755,7 +880,7 @@ impl BindCurseView {
         GroupBox::new()
             .id("devices-group")
             .outline()
-            .bg(cx.theme().group_box.opacity(0.72))
+            .content_style(card_surface(cx))
             .title(section_title(
                 "DISPOSITIVOS CONECTADOS (CLIENTES UDP)",
                 cx,
@@ -769,7 +894,7 @@ impl BindCurseView {
                             .justify_between()
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_size(palette::SIZE_CAPTION)
                                     .text_color(cx.theme().muted_foreground)
                                     .child(traffic_summary),
                             )
@@ -791,8 +916,8 @@ impl BindCurseView {
                             .bg(cx.theme().secondary)
                             .rounded(px(4.0))
                             .font_family(palette::FONT_DISPLAY)
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
+                            .text_size(palette::SIZE_SUBTITLE)
+                            .text_color(cx.theme().primary)
                             .child(div().w(px(160.0)).child("Dispositivo"))
                             .child(div().w(px(110.0)).child("Estado"))
                             .child(div().w(px(110.0)).child("Nivel"))
@@ -813,6 +938,7 @@ impl Render for BindCurseView {
             .size_full()
             .bg(rgb(palette::BACKDROP_HEX))
             .font_family(palette::FONT_BODY)
+            .text_size(palette::SIZE_BODY)
             .text_color(cx.theme().foreground)
             .child(self.bg_view.clone())
             .child(
@@ -822,6 +948,7 @@ impl Render for BindCurseView {
                     .p_3()
                     .gap_3()
                     .overflow_y_scrollbar()
+                    .child(self.render_header(cx))
                     .child(self.render_connection_section(cx))
                     .child(self.render_audio_section(cx))
                     .child(self.render_devices_section(cx)),
