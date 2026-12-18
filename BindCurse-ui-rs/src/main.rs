@@ -61,6 +61,14 @@ fn now_unix_secs() -> f64 {
         .unwrap_or(0.0)
 }
 
+fn section_title(label: &'static str, cx: &App) -> impl IntoElement {
+    div()
+        .font_family(palette::FONT_DISPLAY)
+        .text_base()
+        .text_color(cx.theme().muted_foreground)
+        .child(label)
+}
+
 struct ReactiveBgView {
     renderer: ReactiveFieldRenderer,
     image: Arc<RenderImage>,
@@ -359,7 +367,10 @@ impl BindCurseView {
             .id("connection-group")
             .outline()
             .bg(cx.theme().group_box.opacity(0.72))
-            .title("CONEXIÓN PARA DISPOSITIVO MÓVIL (TRANSMISOR UDP)")
+            .title(section_title(
+                "CONEXIÓN PARA DISPOSITIVO MÓVIL (TRANSMISOR UDP)",
+                cx,
+            ))
             .child(
                 v_flex()
                     .gap_2()
@@ -370,8 +381,8 @@ impl BindCurseView {
                             .gap_2()
                             .child(
                                 div()
-                                    .text_lg()
-                                    .font_weight(FontWeight::BOLD)
+                                    .font_family(palette::FONT_DISPLAY)
+                                    .text_2xl()
                                     .text_color(cx.theme().warning)
                                     .child(banner),
                             )
@@ -481,7 +492,10 @@ impl BindCurseView {
             .id("audio-group")
             .outline()
             .bg(cx.theme().group_box.opacity(0.72))
-            .title("MICRÓFONO VIRTUAL Y MONITOREO DE AUDIO")
+            .title(section_title(
+                "MICRÓFONO VIRTUAL Y MONITOREO DE AUDIO",
+                cx,
+            ))
             .child(
                 v_flex()
                     .gap_2()
@@ -742,7 +756,10 @@ impl BindCurseView {
             .id("devices-group")
             .outline()
             .bg(cx.theme().group_box.opacity(0.72))
-            .title("DISPOSITIVOS CONECTADOS (CLIENTES UDP)")
+            .title(section_title(
+                "DISPOSITIVOS CONECTADOS (CLIENTES UDP)",
+                cx,
+            ))
             .child(
                 v_flex()
                     .gap_2()
@@ -773,8 +790,9 @@ impl BindCurseView {
                             .px_2()
                             .bg(cx.theme().secondary)
                             .rounded(px(4.0))
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .font_family(palette::FONT_DISPLAY)
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
                             .child(div().w(px(160.0)).child("Dispositivo"))
                             .child(div().w(px(110.0)).child("Estado"))
                             .child(div().w(px(110.0)).child("Nivel"))
@@ -794,6 +812,7 @@ impl Render for BindCurseView {
             .relative()
             .size_full()
             .bg(rgb(palette::BACKDROP_HEX))
+            .font_family(palette::FONT_BODY)
             .text_color(cx.theme().foreground)
             .child(self.bg_view.clone())
             .child(
@@ -820,6 +839,7 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
+            palette::register_fonts(cx);
             Theme::change(ThemeMode::Dark, None, cx);
             palette::apply_bindcurse_theme(cx);
 

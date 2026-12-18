@@ -6,8 +6,25 @@
 //! - Luz:       `#a9cdcf`
 //! - Sombras:   `#0f484d`
 
+use std::borrow::Cow;
+
 use gpui_kit::component::theme::{Colorize as _, Theme};
 use gpui_kit::{App, Hsla, rgb};
+
+pub const FONT_DISPLAY: &str = "Squada One";
+pub const FONT_BODY: &str = "Victor Mono";
+
+const SQUADA_ONE_TTF: &[u8] = include_bytes!("../../Assets/Fonts/SquadaOne-Regular.ttf");
+const VICTOR_MONO_TTF: &[u8] = include_bytes!("../../Assets/Fonts/VictorMono-Regular.ttf");
+
+/// Registers the bundled BindCurse fonts (`Squada One` for titles/subtitles and
+/// `Victor Mono` for body text) into GPUI's text system from embedded bytes.
+pub fn register_fonts(cx: &mut App) {
+    let _ = cx.text_system().add_fonts(vec![
+        Cow::Borrowed(SQUADA_ONE_TTF),
+        Cow::Borrowed(VICTOR_MONO_TTF),
+    ]);
+}
 
 pub const PRIMARY_HEX: u32 = 0x29c1cc;
 pub const ACCENT_HEX: u32 = 0xf2cb30;
@@ -64,6 +81,9 @@ pub fn apply_bindcurse_theme(cx: &mut App) {
     let border = light.opacity(0.22);
 
     Theme::update(cx, |theme| {
+        theme.font_family = FONT_BODY.into();
+        theme.mono_font_family = FONT_BODY.into();
+
         let c = &mut theme.colors;
 
         // Core surfaces & typography
