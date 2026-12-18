@@ -2,6 +2,7 @@
 
 mod bg_field;
 mod ipc;
+mod palette;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -357,7 +358,7 @@ impl BindCurseView {
         GroupBox::new()
             .id("connection-group")
             .outline()
-            .bg(cx.theme().background.opacity(0.68))
+            .bg(cx.theme().group_box.opacity(0.72))
             .title("CONEXIÓN PARA DISPOSITIVO MÓVIL (TRANSMISOR UDP)")
             .child(
                 v_flex()
@@ -419,6 +420,7 @@ impl BindCurseView {
                             .child(
                                 Button::new("btn-copy-addr")
                                     .small()
+                                    .primary()
                                     .label("Copiar IP:Puerto")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         let target = format!(
@@ -478,7 +480,7 @@ impl BindCurseView {
         GroupBox::new()
             .id("audio-group")
             .outline()
-            .bg(cx.theme().background.opacity(0.68))
+            .bg(cx.theme().group_box.opacity(0.72))
             .title("MICRÓFONO VIRTUAL Y MONITOREO DE AUDIO")
             .child(
                 v_flex()
@@ -739,7 +741,7 @@ impl BindCurseView {
         GroupBox::new()
             .id("devices-group")
             .outline()
-            .bg(cx.theme().background.opacity(0.68))
+            .bg(cx.theme().group_box.opacity(0.72))
             .title("DISPOSITIVOS CONECTADOS (CLIENTES UDP)")
             .child(
                 v_flex()
@@ -791,7 +793,7 @@ impl Render for BindCurseView {
         div()
             .relative()
             .size_full()
-            .bg(rgb(0x0b0f17))
+            .bg(rgb(palette::BACKDROP_HEX))
             .text_color(cx.theme().foreground)
             .child(self.bg_view.clone())
             .child(
@@ -819,6 +821,7 @@ fn main() {
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
             Theme::change(ThemeMode::Dark, None, cx);
+            palette::apply_bindcurse_theme(cx);
 
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {

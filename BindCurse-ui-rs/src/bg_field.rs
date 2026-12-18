@@ -4,25 +4,15 @@ use gpui_kit::RenderImage;
 use image::{Frame, RgbaImage};
 use smallvec::smallvec;
 
+use crate::palette::{FIELD_BACKDROP_SRGB, FIELD_RAMP_SRGB};
+
 /// Low-resolution procedural texture dimensions.
-/// The `rise` gradient field is ultra-smooth, so GPU bilinear upscaling from
+/// The `horizon` gradient field is ultra-smooth, so GPU bilinear upscaling from
 /// 80x52 looks identical while evaluating 3.3x fewer pixels per frame.
 pub const FIELD_WIDTH: u32 = 80;
 pub const FIELD_HEIGHT: u32 = 52;
 
 const SRGB_LUT_LEN: usize = 512;
-
-/// Base palette from the React Bits GradientASCII component:
-/// ['#1e3fd8', '#f6f8ff', '#a5d8ff', '#38bdf8']
-const BASE_PALETTE_SRGB: [[f32; 3]; 4] = [
-    [0x1e as f32 / 255.0, 0x3f as f32 / 255.0, 0xd8 as f32 / 255.0],
-    [0xf6 as f32 / 255.0, 0xf8 as f32 / 255.0, 0xff as f32 / 255.0],
-    [0xa5 as f32 / 255.0, 0xd8 as f32 / 255.0, 0xff as f32 / 255.0],
-    [0x38 as f32 / 255.0, 0xbd as f32 / 255.0, 0xf8 as f32 / 255.0],
-];
-
-/// Deep dark base behind the translucent gradient field (#0b0f17)
-const BACKDROP_RGB: [f32; 3] = [11.0 / 255.0, 15.0 / 255.0, 23.0 / 255.0];
 
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -321,10 +311,10 @@ pub struct ReactiveFieldRenderer {
 impl ReactiveFieldRenderer {
     pub fn new(shape: FieldShape) -> Self {
         let ramp_lab = [
-            srgb_to_oklab(BASE_PALETTE_SRGB[0]),
-            srgb_to_oklab(BASE_PALETTE_SRGB[1]),
-            srgb_to_oklab(BASE_PALETTE_SRGB[2]),
-            srgb_to_oklab(BASE_PALETTE_SRGB[3]),
+            srgb_to_oklab(FIELD_RAMP_SRGB[0]),
+            srgb_to_oklab(FIELD_RAMP_SRGB[1]),
+            srgb_to_oklab(FIELD_RAMP_SRGB[2]),
+            srgb_to_oklab(FIELD_RAMP_SRGB[3]),
         ];
         let mut srgb_lut = [0.0f32; SRGB_LUT_LEN];
         for (i, slot) in srgb_lut.iter_mut().enumerate() {
@@ -451,11 +441,11 @@ impl ReactiveFieldRenderer {
                 let boost = 1.0 + 0.28 * audio * alpha;
 
                 field_rgb[row + px] = [
-                    (BACKDROP_RGB[0] * (1.0 - field_alpha * 0.72) + sr * field_alpha * boost)
+                    (FIELD_BACKDROP_SRGB[0] * (1.0 - field_alpha * 0.72) + sr * field_alpha * boost)
                         .clamp(0.0, 1.0),
-                    (BACKDROP_RGB[1] * (1.0 - field_alpha * 0.72) + sg * field_alpha * boost)
+                    (FIELD_BACKDROP_SRGB[1] * (1.0 - field_alpha * 0.72) + sg * field_alpha * boost)
                         .clamp(0.0, 1.0),
-                    (BACKDROP_RGB[2] * (1.0 - field_alpha * 0.72) + sb * field_alpha * boost)
+                    (FIELD_BACKDROP_SRGB[2] * (1.0 - field_alpha * 0.72) + sb * field_alpha * boost)
                         .clamp(0.0, 1.0),
                 ];
             }
