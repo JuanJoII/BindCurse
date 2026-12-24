@@ -3,7 +3,7 @@
 Tests de validación de DSP de audio (audioop-lts en C) y aislamiento de lazy imports:
 1. Escalado PCM s16le con saturación/clipping, ganancia 0, buffers vacíos y longitud impar.
 2. Medición RMS y Peak en UDPAudioReceiver con paquetes BCPM y omisión para IPs bloqueadas.
-3. Verificación de lazy imports: importar el demonio no carga dearpygui, numpy, PIL ni gui.theme/helpers.
+3. Verificación de lazy imports: importar el demonio no carga dearpygui, numpy, PIL, resvg_py ni gui.theme/helpers.
 """
 
 import socket
@@ -29,6 +29,7 @@ def test_lazy_imports_and_slots() -> None:
         "numpy",
         "dearpygui",
         "PIL",
+        "resvg_py",
         "bindcurse.gui.window",
         "bindcurse.gui.theme",
         "bindcurse.gui.helpers",
