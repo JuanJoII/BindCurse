@@ -39,7 +39,7 @@ class TrayState:
 
     @property
     def tooltip(self) -> str:
-        mon = "  •  Monitor ON" if self.monitor else ""
+        mon = "  •  Monitor ON" if (self.monitor and self.active_devices > 0) else ""
         return f"{self.status_line}{mon}\nConectar a {self.ip}:{self.port} (UDP)"
 
 

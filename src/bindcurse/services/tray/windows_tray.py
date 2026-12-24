@@ -49,7 +49,8 @@ class WindowsTray(TrayIcon):
             pystray.MenuItem(
                 "Escuchar por la salida de audio",
                 _do(cb.toggle_monitor),
-                checked=lambda _i: self.state.monitor,
+                checked=lambda _i: self.state.monitor and self.state.active_devices > 0,
+                enabled=lambda _i: self.state.active_devices > 0,
             ),
             pystray.MenuItem(
                 "Silenciar micrófono",

@@ -17,7 +17,7 @@ use gpui_kit::component::separator::Separator;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::theme::{ActiveTheme as _, Theme, ThemeMode};
-use gpui_kit::component::{IndexPath, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, IndexPath, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -616,11 +616,27 @@ impl BindCurseView {
                         h_flex()
                             .items_center()
                             .gap_4()
-                            .child(
+                            .child({
+                                let can_monitor = self.status.active_devices > 0
+                                    || self
+                                        .status
+                                        .devices
+                                        .iter()
+                                        .any(|d| d.active && !d.blocked);
                                 Checkbox::new("chk-monitor")
                                     .label("Escuchar micrófono por el output del sistema (Monitor)")
-                                    .checked(self.status.monitor_enabled)
+                                    .checked(can_monitor && self.status.monitor_enabled)
+                                    .disabled(!can_monitor)
                                     .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                        let active = this.status.active_devices > 0
+                                            || this
+                                                .status
+                                                .devices
+                                                .iter()
+                                                .any(|d| d.active && !d.blocked);
+                                        if !active {
+                                            return;
+                                        }
                                         let v = *checked;
                                         this.status.monitor_enabled = v;
                                         this.bridge.mutate_optimistic(|s| s.monitor_enabled = v);
@@ -629,8 +645,8 @@ impl BindCurseView {
                                             if v { 1 } else { 0 }
                                         ));
                                         cx.notify();
-                                    })),
-                            )
+                                    }))
+                            })
                             .child(
                                 Checkbox::new("chk-mute")
                                     .label("Silenciar micrófono virtual (Mute)")

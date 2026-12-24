@@ -36,16 +36,17 @@ class VirtualMicApp:
         self.control_port = self.udp_port + 1
         self.audio = VirtualMicEngine()
 
-        # Apply persisted user audio parameters
+        # Apply persisted user audio parameters.
+        # Monitor starts disabled because it requires an active streaming device.
         self.audio.mic_gain = self.settings.mic_gain
         self.audio.monitor_volume = self.settings.monitor_volume
         self.audio.mic_muted = self.settings.mic_muted
-        self.audio.monitor_enabled = self.settings.monitor_enabled
+        self.audio.monitor_enabled = False
 
         self.receiver = UDPAudioReceiver(
             port=self.udp_port,
             on_audio_chunk=self.audio.process_audio_chunk,
-            on_activity_changed=self._notify_tray,
+            on_activity_changed=self._on_activity_changed,
         )
         self.local_ips: list[tuple[str, str]] = get_local_ips()
         known_ips = [ip for _, ip in self.local_ips]
@@ -84,20 +85,32 @@ class VirtualMicApp:
         if tray is not None:
             tray.notify_change()
 
+    def _has_active_devices(self) -> bool:
+        return self.receiver.get_active_device_count() > 0
+
+    def _sync_monitor_availability(self) -> int:
+        active_devices = self.receiver.get_active_device_count()
+        if active_devices == 0 and self.audio.monitor_enabled:
+            self.audio.set_monitor_enabled(False)
+        return active_devices
+
+    def _on_activity_changed(self) -> None:
+        self._sync_monitor_availability()
+        self._notify_tray()
+
     def get_tray_state(self) -> TrayState:
+        active_devices = self._sync_monitor_availability()
         return TrayState(
             mic_ready=self.audio.virtual_mic_ready,
             muted=self.audio.mic_muted,
             monitor=self.audio.monitor_enabled,
-            active_devices=self.receiver.get_active_device_count(),
+            active_devices=active_devices,
             ip=self.selected_ip,
             port=self.udp_port,
         )
 
     def start_services(self) -> None:
         self.audio.setup_virtual_mic()
-        if self.audio.monitor_enabled:
-            self.audio.set_monitor_enabled(True)
         self.receiver.start()
         self._start_ipc_server()
         self.tray.start()
@@ -400,6 +413,7 @@ class VirtualMicApp:
             return {"ok": True, "devices": self._serialize_devices(devices)}
 
         # Default: STATUS
+        active_devices = self._sync_monitor_availability()
         devices = self.receiver.get_devices_snapshot()
         return {
             "ok": True,
@@ -414,6 +428,7 @@ class VirtualMicApp:
             "backend_name": self.audio.backend_name,
             "status_message": self.audio.status_message,
             "monitor_enabled": self.audio.monitor_enabled,
+            "active_devices": active_devices,
             "mic_muted": self.audio.mic_muted,
             "mic_gain": self.audio.mic_gain,
             "monitor_volume": self.audio.monitor_volume,
@@ -438,6 +453,11 @@ class VirtualMicApp:
             self._notify_tray()
 
     def _on_monitor_toggled(self, _sender: int, app_data: bool) -> None:
+        if not self._has_active_devices():
+            if self.audio.monitor_enabled:
+                self.audio.set_monitor_enabled(False)
+            self._notify_tray()
+            return
         self.audio.set_monitor_enabled(bool(app_data))
         self.settings.monitor_enabled = self.audio.monitor_enabled
         self.settings.save()

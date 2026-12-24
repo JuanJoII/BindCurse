@@ -44,6 +44,7 @@ class GuiSessionWindow:
 
         # Dirty-checking caches to skip redundant DearPyGui C++ mutations
         self._last_mic_ui: tuple[bool, str, str, str] | None = None
+        self._last_monitor_available: bool | None = None
         self._last_vu_overlay: str | None = None
         self._last_vu_value: float = -1.0
         self._vu_silent_frames: int = 120
@@ -73,6 +74,7 @@ class GuiSessionWindow:
         )
         self.keep_in_background: bool = bool(state.get("keep_in_background", True))
         self.monitor_enabled: bool = bool(state.get("monitor_enabled", False))
+        self.monitor_available: bool = self._has_active_devices(state)
         self.mic_muted: bool = bool(state.get("mic_muted", False))
         self.mic_gain: float = float(state.get("mic_gain", 1.0))
         self.monitor_volume: float = float(state.get("monitor_volume", 1.0))
@@ -212,7 +214,24 @@ class GuiSessionWindow:
         if dpg.does_item_exist("copy_status_text"):
             dpg.set_value("copy_status_text", f"Copiado: {target}")
 
+    @staticmethod
+    def _has_active_devices(state: dict[str, Any]) -> bool:
+        if "active_devices" in state:
+            return int(state.get("active_devices", 0)) > 0
+        raw_devices = state.get("devices")
+        if isinstance(raw_devices, list):
+            return any(
+                bool(d.get("active")) and not bool(d.get("blocked"))
+                for d in raw_devices
+                if isinstance(d, dict)
+            )
+        return False
+
     def _on_monitor_toggled(self, _sender: int, app_data: bool) -> None:
+        if not self.monitor_available:
+            if dpg.does_item_exist("monitor_checkbox"):
+                dpg.set_value("monitor_checkbox", False)
+            return
         self.monitor_enabled = bool(app_data)
         with self._state_lock:
             self._last_user_mutation = time.monotonic()
@@ -462,7 +481,8 @@ class GuiSessionWindow:
                 with dpg.group(horizontal=True):
                     dpg.add_checkbox(
                         label="Escuchar micrófono por el output de audio del sistema (Monitor)",
-                        default_value=self.monitor_enabled,
+                        default_value=self.monitor_enabled and self.monitor_available,
+                        enabled=self.monitor_available,
                         tag="monitor_checkbox",
                         callback=self._on_monitor_toggled,
                     )
@@ -614,14 +634,17 @@ class GuiSessionWindow:
 
         self._update_mic_status_ui(state)
 
-        mon_enabled = bool(state.get("monitor_enabled", False))
+        can_monitor = self._has_active_devices(state)
+        self.monitor_available = can_monitor
+        mon_enabled = bool(state.get("monitor_enabled", False)) and can_monitor
         mic_muted = bool(state.get("mic_muted", False))
         keep_bg = bool(state.get("keep_in_background", True))
-        if (
-            dpg.does_item_exist("monitor_checkbox")
-            and dpg.get_value("monitor_checkbox") != mon_enabled
-        ):
-            dpg.set_value("monitor_checkbox", mon_enabled)
+        if dpg.does_item_exist("monitor_checkbox"):
+            if self._last_monitor_available != can_monitor:
+                self._last_monitor_available = can_monitor
+                dpg.configure_item("monitor_checkbox", enabled=can_monitor)
+            if dpg.get_value("monitor_checkbox") != mon_enabled:
+                dpg.set_value("monitor_checkbox", mon_enabled)
         if (
             dpg.does_item_exist("mute_checkbox")
             and dpg.get_value("mute_checkbox") != mic_muted

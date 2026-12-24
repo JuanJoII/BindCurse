@@ -345,10 +345,12 @@ try:
                     "enabled": Variant("b", False),
                 }
             if item_id == M_MONITOR:
+                can_monitor = st.active_devices > 0
                 return {
                     "label": Variant("s", "Escuchar por la salida de audio"),
                     "toggle-type": Variant("s", "checkmark"),
-                    "toggle-state": Variant("i", 1 if st.monitor else 0),
+                    "toggle-state": Variant("i", 1 if (st.monitor and can_monitor) else 0),
+                    "enabled": Variant("b", can_monitor),
                 }
             if item_id == M_MUTE:
                 return {
@@ -385,6 +387,8 @@ try:
             return [M_ROOT] + self.CHILDREN
 
         def _on_click(self, item_id: int) -> None:
+            if item_id == M_MONITOR and self.tray.state.active_devices <= 0:
+                return
             cb = self.tray.cb
             actions = {
                 M_OPEN: cb.show_window,

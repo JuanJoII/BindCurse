@@ -70,6 +70,8 @@ pub struct DaemonStatus {
     #[serde(default)]
     pub monitor_enabled: bool,
     #[serde(default)]
+    pub active_devices: usize,
+    #[serde(default)]
     pub mic_muted: bool,
     #[serde(default = "default_one")]
     pub mic_gain: f32,
@@ -126,6 +128,7 @@ impl Default for DaemonStatus {
             backend_name: default_backend(),
             status_message: default_starting(),
             monitor_enabled: false,
+            active_devices: 0,
             mic_muted: false,
             mic_gain: 1.0,
             monitor_volume: 1.0,
