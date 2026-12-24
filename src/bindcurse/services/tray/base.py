@@ -20,6 +20,8 @@ class TrayState:
         if self.muted:
             return "muted"
         if self.active_devices > 0:
+            if self.monitor:
+                return "monitoring"
             return "streaming"
         return "idle"
 

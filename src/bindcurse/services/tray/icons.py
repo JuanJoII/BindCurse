@@ -1,67 +1,89 @@
-"""Procedurally drawn tray icons (no external image files needed)."""
+"""SVG-backed tray icon loader and rasterizer."""
 
 from __future__ import annotations
 
 from functools import lru_cache
+from io import BytesIO
+import os
+from pathlib import Path
+import sys
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from PIL import Image
 
-# Background colors by state
-STATE_COLORS: dict[str, tuple[int, int, int, int]] = {
-    "idle": (70, 78, 96, 255),  # Gray: waiting for the phone
-    "streaming": (40, 175, 95, 255),  # Green: receiving audio
-    "muted": (200, 55, 65, 255),  # Red: virtual mic muted
-    "error": (220, 140, 30, 255),  # Orange: virtual mic not available
+# Logical tray icon states -> 512x512 SVG assets inside Assets/StateIcons
+STATE_SVG_FILES: dict[str, str] = {
+    "idle": "BindCurse_no_devices.svg",
+    "streaming": "BindCurse_casting.svg",
+    "muted": "BindCurse_casting_muted.svg",
+    "monitoring": "BindCurse_monitoring.svg",
+    "error": "BindCurse_error.svg",
 }
 
 
-@lru_cache(maxsize=16)
+def resolve_state_icons_dir() -> Path:
+    """Locates Assets/StateIcons across env override, packaged builds, and repo checkout."""
+    override = os.environ.get("BINDCURSE_ICONS_DIR", "").strip()
+    candidates: list[Path] = []
+    if override:
+        candidates.append(Path(override))
+
+    exe_dir = Path(sys.executable).resolve().parent
+    repo_root = Path(__file__).resolve().parents[4]
+    candidates.extend(
+        [
+            exe_dir / "Assets" / "StateIcons",
+            repo_root / "Assets" / "StateIcons",
+            Path.cwd() / "Assets" / "StateIcons",
+        ]
+    )
+    for candidate in candidates:
+        if candidate.is_dir():
+            return candidate
+    searched = ", ".join(str(p) for p in candidates)
+    raise FileNotFoundError(f"StateIcons directory not found. Searched: {searched}")
+
+
+def resolve_icon_path(state: str) -> Path:
+    """Resolves the SVG file path for a logical tray icon state."""
+    filename = STATE_SVG_FILES.get(state)
+    if filename is None:
+        expected = ", ".join(sorted(STATE_SVG_FILES))
+        raise ValueError(
+            f"Unknown tray icon state {state!r}. Expected one of: {expected}"
+        )
+    path = resolve_state_icons_dir() / filename
+    if not path.is_file():
+        raise FileNotFoundError(f"Tray icon SVG not found for state {state!r}: {path}")
+    return path
+
+
+@lru_cache(maxsize=32)
+def _rasterize_svg_png(state: str, size: int) -> bytes:
+    """Rasterizes a 512x512 state SVG directly to PNG bytes at the target square size."""
+    import resvg_py
+
+    svg_path = resolve_icon_path(state)
+    return resvg_py.svg_to_bytes(
+        svg_path=str(svg_path),
+        width=size,
+        height=size,
+        skip_system_fonts=True,
+    )
+
+
+@lru_cache(maxsize=32)
 def render_icon(
     state: str = "idle", size: int = 64, monitor: bool = False
 ) -> Image.Image:
-    """Draws a round microphone icon. Rendered at 4x and downscaled for anti-aliasing."""
-    from PIL import Image, ImageDraw
+    """Loads the SVG for the given state as a square RGBA PIL Image (required by pystray)."""
+    from PIL import Image
 
-    scale = 4
-    s = size * scale
-    img = Image.new("RGBA", (s, s), (0, 0, 0, 0))
-    d = ImageDraw.Draw(img)
-
-    bg = STATE_COLORS.get(state, STATE_COLORS["idle"])
-    d.ellipse((0, 0, s - 1, s - 1), fill=bg)
-
-    white = (255, 255, 255, 255)
-    u = s / 64.0  # design units on a 64x64 grid
-
-    # Mic capsule
-    d.rounded_rectangle((24 * u, 11 * u, 40 * u, 37 * u), radius=8 * u, fill=white)
-    # Holder (U arc)
-    d.arc(
-        (17 * u, 19 * u, 47 * u, 45 * u), start=0, end=180, fill=white, width=int(4 * u)
-    )
-    # Stem + base
-    d.rectangle((30 * u, 44 * u, 34 * u, 51 * u), fill=white)
-    d.rounded_rectangle((22 * u, 50 * u, 42 * u, 54 * u), radius=2 * u, fill=white)
-
-    if state == "muted":
-        # Diagonal slash
-        d.line((16 * u, 14 * u, 48 * u, 52 * u), fill=bg, width=int(9 * u))
-        d.line((16 * u, 14 * u, 48 * u, 52 * u), fill=white, width=int(4 * u))
-
-    if monitor:
-        # Small blue badge = monitor (listening through speakers) enabled
-        d.ellipse(
-            (44 * u, 2 * u, 62 * u, 20 * u),
-            fill=(60, 140, 245, 255),
-            outline=white,
-            width=int(2 * u),
-        )
-
-    resized = img.resize((size, size), Image.LANCZOS)
-    img.close()
-    return resized
+    effective_state = "monitoring" if (monitor and state == "streaming") else state
+    png_bytes = _rasterize_svg_png(effective_state, size)
+    with Image.open(BytesIO(png_bytes)) as img:
+        return img.convert("RGBA")
 
 
 def to_argb32_bytes(img: Image.Image) -> bytes:
@@ -75,10 +97,10 @@ def to_argb32_bytes(img: Image.Image) -> bytes:
     return raw
 
 
-@lru_cache(maxsize=16)
+@lru_cache(maxsize=32)
 def render_argb32_icon(
     state: str = "idle", size: int = 48, monitor: bool = False
 ) -> bytes:
-    """Renders and caches the final ARGB32 bytes directly, freeing intermediate PIL images."""
+    """Renders and caches the final ARGB32 bytes directly."""
     img = render_icon(state, size, monitor)
     return to_argb32_bytes(img)
